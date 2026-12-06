@@ -46,7 +46,7 @@ export function Sidebar({
   const shownPlaylists = platform === "spotify" ? spotifyLibrary : playlists;
 
   return (
-    <aside className="flex h-full w-[248px] shrink-0 flex-col border-r border-white/[0.055] liquid-glass px-3 pb-3 pt-1">
+    <aside className="liquid-glass-soft flex h-full w-[248px] shrink-0 flex-col rounded-[22px] px-3 pb-3 pt-1">
       <PlatformSwitcher platform={platform} onChange={setPlatform} />
       <nav className="mt-2 space-y-0.5">
         {NAV.map((item) => {

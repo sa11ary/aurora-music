@@ -84,7 +84,7 @@ function Shell() {
       <AmbientBackground palette={player.palette} />
       <TitleBar />
 
-      <div className="flex min-h-0 flex-1">
+      <div className="flex min-h-0 flex-1 gap-2 p-2">
         <Sidebar
           playlists={library?.playlists ?? []}
           view={view}
@@ -94,7 +94,7 @@ function Shell() {
           demo={library?.demo ?? true}
         />
 
-        <main className="relative min-w-0 flex-1 overflow-hidden">
+        <main className="liquid-glass-soft relative min-w-0 flex-1 overflow-hidden rounded-[24px]">
           <div className="absolute inset-x-0 bottom-[106px] top-0">
             <AnimatePresence mode="wait" initial={false}>
               <motion.div
