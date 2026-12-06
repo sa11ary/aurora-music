@@ -1,0 +1,436 @@
+use std::collections::HashMap;
+
+use tauri::{AppHandle, State};
+use url::Url;
+
+use crate::{
+    auth,
+    media::MediaCmd,
+    models::{Library, Playlist, Track},
+    state::{AppState, AuthStatus},
+    youtube, ytdlp,
+};
+
+#[tauri::command]
+pub fn get_status(state: State<'_, AppState>) -> AuthStatus {
+    state.status()
+}
+
+#[tauri::command]
+pub fn save_credentials(
+    state: State<'_, AppState>,
+    client_id: String,
+    client_secret: String,
+) -> Result<AuthStatus, String> {
+    let id = client_id.trim().to_string();
+    let secret_input = client_secret.trim().to_string();
+
+    if id.is_empty() {
+        return Err("Укажите OAuth Client ID.".into());
+    }
+
+    let mut cfg = state.snapshot_config();
+    let secret = if secret_input.is_empty() {
+        cfg.client_secret
+            .clone()
+            .filter(|s| !s.is_empty())
+            .ok_or("Укажите OAuth Client Secret.")?
+    } else {
+        secret_input
+    };
+
+    let changed = cfg.client_id.as_deref() != Some(id.as_str())
+        || cfg.client_secret.as_deref() != Some(secret.as_str());
+
+    cfg.client_id = Some(id);
+    cfg.client_secret = Some(secret);
+    if changed {
+        cfg.tokens = None;
+        cfg.channel_title = None;
+    }
+
+    state.save_config(&cfg)?;
+    Ok(state.status())
+}
+
+#[tauri::command]
+pub async fn oauth_login(state: State<'_, AppState>) -> Result<AuthStatus, String> {
+    auth::login(&state).await
+}
+
+#[tauri::command]
+pub fn logout(state: State<'_, AppState>) -> Result<AuthStatus, String> {
+    let mut cfg = state.snapshot_config();
+    cfg.tokens = None;
+    cfg.channel_title = None;
+    state.save_config(&cfg)?;
+    Ok(state.status())
+}
+
+#[tauri::command]
+pub fn set_cookies_path(state: State<'_, AppState>, path: String) -> Result<AuthStatus, String> {
+    let trimmed = path.trim().to_string();
+    if !trimmed.is_empty() {
+        let candidate = std::path::PathBuf::from(&trimmed);
+        if !candidate.is_file() {
+            return Err("Файл cookies.txt не найден по указанному пути.".into());
+        }
+    }
+
+    let mut cfg = state.snapshot_config();
+    cfg.cookies_path = if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    };
+    state.save_config(&cfg)?;
+    Ok(state.status())
+}
+
+#[tauri::command]
+pub async fn get_library(app: AppHandle, state: State<'_, AppState>) -> Result<Library, String> {
+    Ok(youtube::library(&state, Some(&app)).await)
+}
+
+#[tauri::command]
+pub async fn get_playlist(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    playlist_id: String,
+) -> Result<Vec<Track>, String> {
+    youtube::playlist_tracks(&state, &playlist_id, Some(&app)).await
+}
+
+#[tauri::command]
+pub async fn search_tracks(
+    state: State<'_, AppState>,
+    query: String,
+) -> Result<Vec<Track>, String> {
+    youtube::search(&state, &query).await
+}
+
+#[tauri::command]
+pub async fn resolve_track(
+    state: State<'_, AppState>,
+    video_id: String,
+) -> Result<String, String> {
+    // Spotify-sourced tracks carry `spotify::<artist>::<title>`; resolve audio via YouTube.
+    if let Some(rest) = video_id.strip_prefix("spotify::") {
+        let mut parts = rest.splitn(2, "::");
+        let artist = parts.next().unwrap_or_default();
+        let title = parts.next().unwrap_or_default();
+        return resolve_spotify(&state, artist, title).await;
+    }
+    ytdlp::resolve(&state, &video_id).await
+}
+
+async fn resolve_spotify(state: &AppState, artist: &str, title: &str) -> Result<String, String> {
+    let query = format!("{artist} - {title}");
+    let found = youtube::search(state, &query).await.unwrap_or_default();
+    let chosen = found
+        .into_iter()
+        .find(|t| !t.id.is_empty() && !t.id.starts_with("spotify::"))
+        .ok_or_else(|| format!("Не удалось найти на YouTube: {query}"))?;
+    ytdlp::resolve(state, &chosen.id).await
+}
+
+#[tauri::command]
+pub fn clear_audio_cache(state: State<'_, AppState>) -> Result<f64, String> {
+    ytdlp::clear_cache(&state)
+}
+
+#[tauri::command]
+pub fn media_metadata(
+    state: State<'_, AppState>,
+    title: String,
+    artist: String,
+    album: String,
+    cover: String,
+    duration_ms: u64,
+) {
+    state.send_media(MediaCmd::Metadata {
+        title,
+        artist,
+        album,
+        cover,
+        duration_ms,
+    });
+}
+
+#[tauri::command]
+pub fn media_playback(state: State<'_, AppState>, playing: bool, position_ms: u64) {
+    state.send_media(MediaCmd::Playback {
+        playing,
+        position_ms,
+    });
+}
+
+#[tauri::command]
+pub fn media_progress(state: State<'_, AppState>, position_ms: u64) {
+    state.send_media(MediaCmd::Progress(position_ms));
+}
+
+#[tauri::command]
+pub fn media_stop(state: State<'_, AppState>) {
+    state.send_media(MediaCmd::Stop);
+}
+
+#[tauri::command]
+pub fn quit_app(app: AppHandle) {
+    app.exit(0);
+}
+
+#[tauri::command]
+pub fn open_external(url: String) -> Result<(), String> {
+    let parsed = Url::parse(&url).map_err(|_| "Некорректная ссылка.".to_string())?;
+    if parsed.scheme() != "https" {
+        return Err("Разрешены только защищённые https-ссылки.".into());
+    }
+    let host = parsed.host_str().unwrap_or_default();
+    let allowed = host == "console.cloud.google.com"
+        || host == "developers.google.com"
+        || host == "support.google.com"
+        || host == "myaccount.google.com"
+        || host == "github.com";
+    if !allowed {
+        return Err("Этот домен не разрешён.".into());
+    }
+    open::that(parsed.as_str()).map_err(|e| format!("Не удалось открыть браузер: {e}"))
+}
+
+fn allowed_image_host(url: &Url) -> bool {
+    if url.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    host.ends_with("ytimg.com")
+        || host.ends_with("googleusercontent.com")
+        || host.ends_with("ggpht.com")
+        || host.ends_with("scdn.co")
+}
+
+fn boost(mut color: [u8; 3]) -> [u8; 3] {
+    let max = *color.iter().max().unwrap_or(&1) as f32;
+    let scale = if max < 110.0 {
+        (110.0 / max.max(12.0)).min(2.4)
+    } else {
+        1.0
+    };
+    for channel in color.iter_mut() {
+        let value = *channel as f32 * scale * 0.9 + 255.0 * 0.1;
+        *channel = value.min(255.0) as u8;
+    }
+    color
+}
+
+fn distance(a: &[u8; 3], b: &[u8; 3]) -> f32 {
+    let dr = a[0] as f32 - b[0] as f32;
+    let dg = a[1] as f32 - b[1] as f32;
+    let db = a[2] as f32 - b[2] as f32;
+    (dr * dr + dg * dg + db * db).sqrt()
+}
+
+async fn fetch_cover_bytes(state: &AppState, url: Url) -> Result<Vec<u8>, String> {
+    let response = state
+        .http
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("Не удалось загрузить обложку: {e}"))?;
+    if !response.status().is_success() {
+        return Err(format!("Обложка вернула HTTP {}.", response.status()));
+    }
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|e| format!("Не удалось прочитать обложку: {e}"))?;
+    if bytes.len() > 12 * 1024 * 1024 {
+        return Err("Обложка слишком большая.".into());
+    }
+    Ok(bytes.to_vec())
+}
+
+#[tauri::command]
+pub async fn get_palette(state: State<'_, AppState>, url: String) -> Result<Vec<[u8; 3]>, String> {    let parsed = Url::parse(&url).map_err(|_| "Некорректная ссылка на обложку.".to_string())?;
+    if !allowed_image_host(&parsed) {
+        return Err("Недопустимый домен обложки.".into());
+    }
+
+    if let Some(cached) = state.palette_cache.lock().unwrap().get(&url).cloned() {
+        return Ok(cached);
+    }
+
+    let bytes = match fetch_cover_bytes(&state, parsed.clone()).await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            // maxresdefault is missing for older uploads; hqdefault always exists.
+            let fallback_url = url.replace("maxresdefault.jpg", "hqdefault.jpg");
+            if fallback_url == url {
+                return Err(error);
+            }
+            let fallback = Url::parse(&fallback_url)
+                .map_err(|_| "Некорректная ссылка на обложку.".to_string())?;
+            fetch_cover_bytes(&state, fallback)
+                .await
+                .map_err(|_| error)?
+        }
+    };
+
+    let image = image::load_from_memory(&bytes).map_err(|e| format!("Битая обложка: {e}"))?;
+    let small = image
+        .resize_exact(48, 48, image::imageops::FilterType::Triangle)
+        .to_rgb8();
+
+    let mut buckets: HashMap<(u8, u8, u8), (f32, f32, f32, f32)> = HashMap::new();
+    for pixel in small.pixels() {
+        let [r, g, b] = pixel.0;
+        let rf = r as f32 / 255.0;
+        let gf = g as f32 / 255.0;
+        let bf = b as f32 / 255.0;
+        let max = rf.max(gf).max(bf);
+        let min = rf.min(gf).min(bf);
+        if max < 0.07 {
+            continue;
+        }
+        let saturation = if max > 0.0 { (max - min) / max } else { 0.0 };
+        let weight = 0.02 + saturation.powf(0.7) * max;
+        let entry = buckets.entry((r / 32, g / 32, b / 32)).or_insert((0.0, 0.0, 0.0, 0.0));
+        entry.0 += weight;
+        entry.1 += r as f32 * weight;
+        entry.2 += g as f32 * weight;
+        entry.3 += b as f32 * weight;
+    }
+
+    let mut ranked: Vec<((u8, u8, u8), (f32, f32, f32, f32))> =
+        buckets.into_iter().collect();
+    ranked.sort_by(|a, b| b.1 .0.partial_cmp(&a.1 .0).unwrap_or(std::cmp::Ordering::Equal));
+
+    let mut palette: Vec<[u8; 3]> = Vec::new();
+    for (_, (weight, rs, gs, bs)) in ranked {
+        if weight <= 0.0 {
+            continue;
+        }
+        let color = boost([
+            (rs / weight).round().clamp(0.0, 255.0) as u8,
+            (gs / weight).round().clamp(0.0, 255.0) as u8,
+            (bs / weight).round().clamp(0.0, 255.0) as u8,
+        ]);
+        if palette.iter().all(|existing| distance(existing, &color) > 58.0) {
+            palette.push(color);
+        }
+        if palette.len() >= 3 {
+            break;
+        }
+    }
+
+    if palette.is_empty() {
+        palette = vec![[255, 55, 95], [126, 72, 220], [30, 130, 160]];
+    }
+
+    state
+        .palette_cache
+        .lock()
+        .unwrap()
+        .insert(url.clone(), palette.clone());
+
+    Ok(palette)
+}
+
+// ---- Spotify (public links, no keys/OAuth) ----
+#[tauri::command]
+pub fn spotify_status(state: State<'_, AppState>) -> serde_json::Value {
+    let sp_dc_set = crate::spotify::has_sp_dc(&state);
+    let auth = crate::spotify::read_spotify_auth(&state);
+    let authenticated = crate::spotify::is_authenticated(&state);
+    serde_json::json!({ "authenticated": authenticated, "hasCredentials": auth.client_id.is_some() && auth.client_secret.is_some(), "public": true, "spDcSet": sp_dc_set, "clientId": auth.client_id, "redirectUri": crate::spotify::SPOTIFY_REDIRECT, "scopes": crate::spotify::SCOPES })
+}
+
+#[tauri::command]
+pub async fn spotify_library(state: State<'_, AppState>) -> Result<Vec<Playlist>, String> { crate::spotify::playlists(&state).await }
+
+#[tauri::command]
+pub async fn spotify_playlist(app: AppHandle, state: State<'_, AppState>, playlist_id: String) -> Result<Vec<Track>, String> { crate::spotify::playlist_tracks(&state, &playlist_id, Some(&app)).await }
+
+#[tauri::command]
+pub fn spotify_add_playlist(state: State<'_, AppState>, url: String) -> Result<Playlist, String> { crate::spotify::add_user_playlist(&state, &url) }
+
+#[tauri::command]
+pub fn spotify_remove_playlist(state: State<'_, AppState>, id: String) -> Result<Vec<Playlist>, String> { crate::spotify::remove_user_playlist(&state, &id) }
+
+// ---- Spotify -> YouTube sync (Task 4) ----
+#[tauri::command]
+pub fn sync_list(state: State<'_, AppState>) -> Vec<crate::sync::SyncLink> {
+    crate::sync::read_links(&state)
+}
+
+#[tauri::command]
+pub fn sync_upsert(state: State<'_, AppState>, link: crate::sync::SyncLink) -> Result<Vec<crate::sync::SyncLink>, String> {
+    let mut links = crate::sync::read_links(&state);
+    if let Some(existing) = links.iter_mut().find(|l| l.id == link.id) { *existing = link; } else { links.push(link); }
+    crate::sync::write_links(&state, &links)?;
+    Ok(links)
+}
+
+#[tauri::command]
+pub fn sync_remove(state: State<'_, AppState>, id: String) -> Result<Vec<crate::sync::SyncLink>, String> {
+    let mut links = crate::sync::read_links(&state);
+    links.retain(|l| l.id != id);
+    crate::sync::write_links(&state, &links)?;
+    Ok(links)
+}
+
+#[tauri::command]
+pub async fn sync_now(app: AppHandle, id: String) -> Result<usize, String> {
+    crate::sync::sync_link(&app, &id, true).await
+}
+
+// Re-auth with write scope (`https://www.googleapis.com/auth/youtube`).
+#[tauri::command]
+pub async fn google_refresh_permissions(state: State<'_, AppState>) -> Result<crate::state::AuthStatus, String> {
+    auth::login(&state).await
+}
+
+#[tauri::command]
+pub async fn create_playlist(state: State<'_, AppState>, title: String, description: Option<String>, privacy: String) -> Result<Playlist, String> {
+    youtube::create_playlist(&state, title, description, privacy).await
+}
+
+#[tauri::command]
+pub async fn add_to_playlist(state: State<'_, AppState>, playlist_id: String, video_id: String) -> Result<Option<String>, String> {
+    youtube::add_to_playlist(&state, &playlist_id, &video_id).await
+}
+
+#[tauri::command]
+pub async fn remove_from_playlist(state: State<'_, AppState>, playlist_id: String, playlist_item_id: String) -> Result<(), String> {
+    youtube::remove_from_playlist(&state, &playlist_id, &playlist_item_id).await
+}
+
+#[tauri::command]
+pub async fn find_youtube_video_id(state: State<'_, AppState>, query: String) -> Result<String, String> {
+    youtube::find_youtube_video_id(&state, &query).await
+}
+#[tauri::command]
+pub fn spotify_set_sp_dc(state: State<'_, AppState>, sp_dc: String) -> Result<(), String> { crate::spotify::set_sp_dc(&state, &sp_dc) }
+
+#[tauri::command]
+pub fn spotify_refresh_playlist(state: State<'_, AppState>, id: String) { crate::spotify::refresh_playlist_cache(&state, &id); }
+#[tauri::command]
+pub fn spotify_redirect_uri() -> String { crate::spotify::SPOTIFY_REDIRECT.to_string() }
+
+#[tauri::command]
+pub async fn spotify_login(state: State<'_, AppState>, client_id: String, client_secret: String) -> Result<(), String> { crate::spotify::login(&state, client_id, client_secret).await }
+
+#[tauri::command]
+pub async fn spotify_logout(state: State<'_, AppState>) -> Result<(), String> { crate::spotify::logout(&state).await }
+#[tauri::command]
+pub fn get_supabase_config(state: State<'_, AppState>) -> serde_json::Value { let cfg=state.snapshot_config(); serde_json::json!({ "supabaseUrl": cfg.supabase_url, "supabaseAnonKey": cfg.supabase_anon_key }) }
+
+#[tauri::command]
+pub fn set_supabase_config(state: State<'_, AppState>, supabase_url: Option<String>, supabase_anon_key: Option<String>) -> Result<(), String> { let mut cfg=state.snapshot_config(); cfg.supabase_url=supabase_url.filter(|s|!s.trim().is_empty()); cfg.supabase_anon_key=supabase_anon_key.filter(|s|!s.trim().is_empty()); state.save_config(&cfg) }
+#[tauri::command]
+pub async fn check_update(state: State<'_, AppState>) -> Result<crate::updater::UpdateInfo, String> { crate::updater::check_update(&state.http).await }
+
+#[tauri::command]
+pub async fn install_update(app: AppHandle, state: State<'_, AppState>, download_url: String) -> Result<(), String> { crate::updater::install_update(&app, &state.http, &download_url).await }

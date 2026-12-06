@@ -1,0 +1,37 @@
+[package]
+name = "aurora-music"
+version = "0.1.0"
+description = "Aurora Music — a native YouTube Music desktop player"
+authors = ["Aurora Music"]
+edition = "2021"
+rust-version = "1.77"
+
+[lib]
+name = "aurora_music_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png", "protocol-asset"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", features = ["json", "gzip"] }
+tokio = { version = "1", features = ["process", "time", "sync", "rt-multi-thread"] }
+url = "2"
+open = "5"
+window-vibrancy = "0.8"
+souvlaki = "0.9"
+raw-window-handle = "0.6"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+rand = "0.8"
+base64 = "0.22"
+sha2 = "0.10"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true

@@ -1,0 +1,324 @@
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::{mpsc::Sender, Mutex},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use serde::{Deserialize, Serialize};
+
+use crate::{media::MediaCmd, models::Playlist};
+
+#[derive(Default, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Tokens {
+    pub access_token: String,
+    pub refresh_token: Option<String>,
+    pub expires_at: i64,
+    pub scope: Option<String>,
+}
+
+#[derive(Default, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AppConfig {
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
+    pub tokens: Option<Tokens>,
+    pub cookies_path: Option<String>,
+    pub channel_title: Option<String>,
+    #[serde(default)]
+    pub supabase_url: Option<String>,
+    #[serde(default)]
+    pub supabase_anon_key: Option<String>,
+}
+
+#[derive(Default, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", default)]
+pub struct AuthFile {
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
+    pub access_token: Option<String>,
+    pub refresh_token: Option<String>,
+    pub expires_at: Option<i64>,
+    pub scope: Option<String>,
+    pub channel_title: Option<String>,
+    pub profile: serde_json::Value,
+    pub playlists: Vec<Playlist>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthStatus {
+    pub authenticated: bool,
+    pub needs_write_permission: bool,
+    pub has_credentials: bool,
+    pub demo: bool,
+    pub channel_title: Option<String>,
+    pub client_id: Option<String>,
+    pub client_secret_set: bool,
+    pub yt_dlp_found: bool,
+    pub cookies_set: bool,
+    pub cache_mb: f64,
+    pub version: String,
+}
+
+pub struct AppState {
+    pub http: reqwest::Client,
+    pub config: Mutex<AppConfig>,
+    pub config_path: PathBuf,
+    pub audio_dir: PathBuf,
+    pub palette_cache: Mutex<HashMap<String, Vec<[u8; 3]>>>,
+    pub media_tx: Mutex<Option<Sender<MediaCmd>>>,
+    pub download_lock: tokio::sync::Mutex<()>,
+    pub yt_dlp: Mutex<Option<PathBuf>>,
+    pub version: String,
+    // Playlist cache: in-memory + on-disk, reopened instantly; revalidated in background.
+    pub playlist_cache: Mutex<HashMap<String, PlaylistCache>>,
+    pub playlist_cache_dir: PathBuf,
+    pub auth_path: PathBuf,
+    pub library_cache_path: PathBuf,
+}
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaylistCache {
+    pub tracks: Vec<crate::models::Track>,
+    pub total: u64,
+    pub fetched_at: i64,
+}
+
+impl AppState {
+    pub fn new(config_path: PathBuf, audio_dir: PathBuf, yt_dlp: Option<PathBuf>) -> Self {
+        let auth_path = config_path
+            .parent()
+            .map(|p| p.join("auth.json"))
+            .unwrap_or_else(|| config_path.with_file_name("auth.json"));
+        let config = load_config(&config_path, &auth_path);
+        let _ = fs::create_dir_all(&audio_dir);
+        // On-disk playlist cache next to audio, created on demand.
+        let playlist_cache_dir = audio_dir
+            .parent()
+            .map(|p| p.join("playlist_cache"))
+            .unwrap_or_else(|| audio_dir.join("playlist_cache"));
+        let _ = fs::create_dir_all(&playlist_cache_dir);
+        let library_cache_path = config_path
+            .parent()
+            .map(|p| p.join("library_cache.json"))
+            .unwrap_or_else(|| config_path.with_file_name("library_cache.json"));
+        let http = reqwest::Client::builder()
+            .user_agent("AuroraMusic/0.1 (Windows; Tauri)")
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+
+        Self {
+            http,
+            config: Mutex::new(config),
+            config_path,
+            audio_dir,
+            palette_cache: Mutex::new(HashMap::new()),
+            media_tx: Mutex::new(None),
+            download_lock: tokio::sync::Mutex::new(()),
+            yt_dlp: Mutex::new(yt_dlp),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            playlist_cache: Mutex::new(HashMap::new()),
+            playlist_cache_dir,
+            auth_path,
+            library_cache_path,
+        }
+    }
+
+    fn cache_file(&self, id: &str) -> PathBuf {
+        let safe: String = id
+            .chars()
+            .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+        self.playlist_cache_dir.join(format!("{safe}.json"))
+    }
+
+    pub fn get_cached_playlist(&self, id: &str) -> Option<PlaylistCache> {
+        // In-memory first.
+        if let Some(cached) = self.playlist_cache.lock().unwrap().get(id).cloned() {
+            return Some(cached);
+        }
+        // Fall back to disk, and populate memory.
+        let raw = fs::read_to_string(self.cache_file(id)).ok()?;
+        let cached: PlaylistCache = serde_json::from_str(&raw).ok()?;
+        self.playlist_cache.lock().unwrap().insert(id.to_string(), cached.clone());
+        Some(cached)
+    }
+
+    pub fn set_cached_playlist(&self, id: &str, cache: PlaylistCache) {
+        self.playlist_cache.lock().unwrap().insert(id.to_string(), cache.clone());
+        if let Ok(json) = serde_json::to_string(&cache) {
+            let _ = fs::write(self.cache_file(id), json);
+        }
+    }
+
+    pub fn get_cached_library(&self) -> Option<crate::models::Library> {
+        // Full cached library, else reconstruct from auth.json cached playlists.
+        if let Some(lib) = fs::read_to_string(&self.library_cache_path).ok().and_then(|raw| serde_json::from_str::<crate::models::Library>(&raw).ok()) {
+            return Some(lib);
+        }
+        let auth = read_auth_json(&self.auth_path)?;
+        if auth.playlists.is_empty() && auth.channel_title.is_none() { return None; }
+        Some(crate::models::Library {
+            demo: false,
+            playlists: auth.playlists,
+            liked: Vec::new(),
+            channel_title: auth.channel_title,
+            auth_error: None,
+        })
+    }
+
+    pub fn set_cached_library(&self, library: &crate::models::Library) {
+        if let Ok(json) = serde_json::to_string(library) {
+            let _ = fs::write(&self.library_cache_path, json);
+        }
+        // also mirror cached playlists into auth.json
+        if let Some(mut auth) = read_auth_json(&self.auth_path) {
+            auth.playlists = library.playlists.clone();
+            if let Ok(json) = serde_json::to_string_pretty(&auth) {
+                let _ = fs::write(&self.auth_path, json);
+            }
+        }
+    }
+
+    pub fn snapshot_config(&self) -> AppConfig {
+        self.config.lock().unwrap().clone()
+    }
+
+    pub fn save_config(&self, cfg: &AppConfig) -> Result<(), String> {
+        if let Some(parent) = self.config_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("Не удалось создать папку настроек: {e}"))?;
+        }
+        let json = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
+        fs::write(&self.config_path, json).map_err(|e| format!("Не удалось сохранить настройки: {e}"))?;
+        write_auth_json(&self.auth_path, cfg)?;
+        Ok(())
+    }
+
+    pub fn status(&self) -> AuthStatus {
+        let cfg = self.snapshot_config();
+        let authenticated = cfg
+            .tokens
+            .as_ref()
+            .map(|t| !t.access_token.is_empty() || t.refresh_token.is_some())
+            .unwrap_or(false);
+
+        let needs_write_permission = authenticated && !scope_has_write(&cfg.tokens.as_ref().and_then(|t| t.scope.clone()));
+        AuthStatus {
+            authenticated,
+            needs_write_permission,
+            has_credentials: cfg.client_id.is_some() && cfg.client_secret.is_some(),
+            demo: !authenticated,
+            channel_title: cfg.channel_title.clone(),
+            client_id: cfg.client_id.clone(),
+            client_secret_set: cfg.client_secret.is_some(),
+            yt_dlp_found: self.yt_dlp.lock().unwrap().is_some(),
+            cookies_set: cfg.cookies_path.is_some(),
+            cache_mb: self.cache_size_mb(),
+            version: self.version.clone(),
+        }
+    }
+
+    pub fn credentials(&self) -> Result<(String, String), String> {
+        let cfg = self.snapshot_config();
+        match (cfg.client_id, cfg.client_secret) {
+            (Some(id), Some(secret)) if !id.is_empty() && !secret.is_empty() => Ok((id, secret)),
+            _ => Err("NO_CREDENTIALS: сначала укажите OAuth Client ID и Client Secret в настройках.".into()),
+        }
+    }
+
+    pub fn cookies_path(&self) -> Option<PathBuf> {
+        self.snapshot_config()
+            .cookies_path
+            .filter(|p| !p.trim().is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.exists())
+    }
+
+    pub fn cache_size_mb(&self) -> f64 {
+        let mut total: u64 = 0;
+        if let Ok(entries) = fs::read_dir(&self.audio_dir) {
+            for entry in entries.flatten() {
+                if let Ok(meta) = entry.metadata() {
+                    total += meta.len();
+                }
+            }
+        }
+        (total as f64 / 1024.0 / 1024.0 * 10.0).round() / 10.0
+    }
+
+    pub fn set_media_sender(&self, tx: Sender<MediaCmd>) {
+        *self.media_tx.lock().unwrap() = Some(tx);
+    }
+
+    pub fn send_media(&self, cmd: MediaCmd) {
+        if let Ok(guard) = self.media_tx.lock() {
+            if let Some(tx) = guard.as_ref() {
+                let _ = tx.send(cmd);
+            }
+        }
+    }
+}
+
+
+fn scope_has_write(scope: &Option<String>) -> bool {
+    scope
+        .as_deref()
+        .map(|s| s.split_whitespace().any(|part| part == "https://www.googleapis.com/auth/youtube"))
+        .unwrap_or(false)
+}
+
+fn write_auth_json(auth_path: &Path, cfg: &AppConfig) -> Result<(), String> {
+    let auth = AuthFile {
+        client_id: cfg.client_id.clone(),
+        client_secret: cfg.client_secret.clone(),
+        access_token: cfg.tokens.as_ref().map(|t| t.access_token.clone()),
+        refresh_token: cfg.tokens.as_ref().and_then(|t| t.refresh_token.clone()),
+        expires_at: cfg.tokens.as_ref().map(|t| t.expires_at),
+        scope: cfg.tokens.as_ref().and_then(|t| t.scope.clone()),
+        channel_title: cfg.channel_title.clone(),
+        profile: read_auth_json(auth_path).map(|a| a.profile).unwrap_or_else(|| serde_json::json!({ "channelTitle": cfg.channel_title })),
+        playlists: read_auth_json(auth_path).map(|a| a.playlists).unwrap_or_default(),
+    };
+    let json = serde_json::to_string_pretty(&auth).map_err(|e| e.to_string())?;
+    if let Some(parent) = auth_path.parent() { let _ = fs::create_dir_all(parent); }
+    fs::write(auth_path, json).map_err(|e| e.to_string())
+}
+
+pub fn read_auth_json(auth_path: &Path) -> Option<AuthFile> {
+    let raw = fs::read_to_string(auth_path).ok()?;
+    serde_json::from_str::<AuthFile>(&raw).ok()
+}
+
+pub fn load_config(path: &Path, auth_path: &Path) -> AppConfig {
+    let mut cfg = fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<AppConfig>(&raw).ok())
+        .unwrap_or_default();
+    // Optimistic auth: overlay session from auth.json if present (no network needed).
+    if let Some(auth) = read_auth_json(auth_path) {
+        if auth.client_id.is_some() { cfg.client_id = auth.client_id; }
+        if auth.client_secret.is_some() { cfg.client_secret = auth.client_secret; }
+        if auth.channel_title.is_some() { cfg.channel_title = auth.channel_title; }
+        if auth.refresh_token.is_some() || auth.access_token.is_some() {
+            cfg.tokens = Some(Tokens {
+                access_token: auth.access_token.unwrap_or_default(),
+                refresh_token: auth.refresh_token,
+                expires_at: auth.expires_at.unwrap_or(0),
+                scope: auth.scope,
+            });
+        }
+    }
+    cfg
+}
+
+pub fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}

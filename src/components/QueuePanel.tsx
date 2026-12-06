@@ -1,0 +1,141 @@
+import { AnimatePresence, motion } from "framer-motion";
+import { ListMusic, Play, X } from "lucide-react";
+import clsx from "clsx";
+import { usePlayer } from "../state/PlayerContext";
+import { formatTime } from "../lib/format";
+import { AddToPlaylist } from "./AddToPlaylist";
+import { Cover } from "./Cover";
+import { Equalizer } from "./Equalizer";
+
+export function QueuePanel() {
+  const player = usePlayer();
+
+  return (
+    <AnimatePresence>
+      {player.isQueueOpen && (
+        <>
+          <motion.div
+            key="queue-backdrop"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.2 }}
+            onClick={() => player.setQueueOpen(false)}
+            className="absolute inset-0 z-30 bg-black/20"
+          />
+          <motion.aside
+            key="queue-panel"
+            initial={{ x: 340, opacity: 0 }}
+            animate={{ x: 0, opacity: 1 }}
+            exit={{ x: 340, opacity: 0 }}
+            transition={{ type: "spring", stiffness: 320, damping: 34 }}
+            className="absolute bottom-[106px] right-3 top-3 z-30 flex w-[336px] flex-col overflow-hidden rounded-[22px] liquid-glass"
+          >
+            <div className="flex items-center justify-between border-b border-white/[0.06] px-5 py-4">
+              <div className="flex items-center gap-2">
+                <ListMusic className="h-4 w-4 text-white/45" />
+                <span className="text-[13px] font-semibold text-white/85">Очередь</span>
+                <span className="text-[11px] text-white/30">{player.queue.length}</span>
+              </div>
+              <motion.button
+                type="button"
+                aria-label="Закрыть очередь"
+                whileHover={{ scale: 1.1, backgroundColor: "rgba(255,255,255,0.1)" }}
+                whileTap={{ scale: 0.9 }}
+                onClick={() => player.setQueueOpen(false)}
+                className="flex h-7 w-7 items-center justify-center rounded-full text-white/45"
+              >
+                <X className="h-3.5 w-3.5" />
+              </motion.button>
+            </div>
+
+            <div className="scroll-area flex-1 overflow-y-auto px-2.5 py-2">
+              {player.queue.length === 0 && (
+                <div className="px-4 py-10 text-center">
+                  <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-white/[0.04] text-white/30">
+                    <Play className="h-5 w-5" />
+                  </div>
+                  <div className="mt-3 text-[13px] font-medium text-white/60">Очередь пуста</div>
+                  <p className="mt-1 text-[11.5px] leading-relaxed text-white/32">
+                    Запустите плейлист или трек — продолжение появится здесь.
+                  </p>
+                </div>
+              )}
+
+              {player.queue.map((track, index) => {
+                const active = index === player.index;
+                return (
+                  <motion.div
+                    key={`${track.id}-${index}`}
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); player.jumpTo(index); } }}
+                    whileHover={{ backgroundColor: "rgba(255,255,255,0.055)" }}
+                    whileTap={{ scale: 0.99 }}
+                    onClick={() => player.jumpTo(index)}
+                    className={clsx(
+                      "group flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors",
+                      active && "bg-white/[0.075]",
+                    )}
+                  >
+                    <div className="relative">
+                      <Cover
+                        src={track.cover}
+                        trackId={track.id}
+                        alt={track.title}
+                        className="h-9 w-9"
+                        rounded="rounded-[6px]"
+                        iconClassName="h-4 w-4"
+                      />
+                      <span
+                        className={clsx(
+                          "absolute inset-0 flex items-center justify-center rounded-[6px] bg-black/45 opacity-0 transition-opacity group-hover:opacity-100",
+                          active && "opacity-100",
+                        )}
+                      >
+                        {active ? (
+                          <Equalizer playing={player.isPlaying} bars={3} className="h-2.5 text-white" />
+                        ) : (
+                          <Play className="h-3.5 w-3.5 fill-white text-white" />
+                        )}
+                      </span>
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div
+                        className={clsx(
+                          "truncate text-[12px] font-medium leading-tight",
+                          active ? "text-[#ff7c98]" : "text-white/82",
+                        )}
+                      >
+                        {track.title}
+                      </div>
+                      <div className="mt-0.5 truncate text-[10.5px] leading-tight text-white/38">
+                        {track.artist}
+                      </div>
+                    </div>
+                    <AddToPlaylist track={track} />
+                    <span className="text-[10px] tabular-nums text-white/28">
+                      {formatTime(track.duration)}
+                    </span>
+                  </motion.div>
+                );
+              })}
+            </div>
+
+            {player.queue.length > 0 && (
+              <div className="border-t border-white/[0.06] px-5 py-3 text-[10.5px] text-white/30">
+                {player.repeat === "one"
+                  ? "Повтор текущего трека"
+                  : player.shuffle
+                    ? "Перемешивание включено"
+                    : player.repeat === "all"
+                      ? "Повтор всей очереди"
+                      : "Конец очереди после последнего трека"}
+              </div>
+            )}
+          </motion.aside>
+        </>
+      )}
+    </AnimatePresence>
+  );
+}

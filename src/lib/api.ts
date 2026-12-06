@@ -1,0 +1,77 @@
+import { invoke } from "@tauri-apps/api/core";
+import type { AuthStatus, Library, Playlist, RGB, SyncLink, Track } from "../types";
+
+export const api = {
+  status: () => invoke<AuthStatus>("get_status"),
+  saveCredentials: (clientId: string, clientSecret: string) =>
+    invoke<AuthStatus>("save_credentials", { clientId, clientSecret }),
+  login: () => invoke<AuthStatus>("oauth_login"),
+  logout: () => invoke<AuthStatus>("logout"),
+  setCookiesPath: (path: string) => invoke<AuthStatus>("set_cookies_path", { path }),
+  library: () => invoke<Library>("get_library"),
+  playlist: (playlistId: string) =>
+    invoke<Track[]>("get_playlist", { playlistId }),
+  search: (query: string) => invoke<Track[]>("search_tracks", { query }),
+  resolve: (videoId: string) => invoke<string>("resolve_track", { videoId }),
+  palette: (url: string) => invoke<RGB[]>("get_palette", { url }),
+  clearCache: () => invoke<number>("clear_audio_cache"),
+  mediaMetadata: (payload: {
+    title: string;
+    artist: string;
+    album: string;
+    cover: string;
+    durationMs: number;
+  }) => invoke<void>("media_metadata", payload),
+  mediaPlayback: (playing: boolean, positionMs: number) =>
+    invoke<void>("media_playback", { playing, positionMs }),
+  mediaProgress: (positionMs: number) =>
+    invoke<void>("media_progress", { positionMs }),
+  mediaStop: () => invoke<void>("media_stop"),
+  quit: () => invoke<void>("quit_app"),
+  createPlaylist: (title: string, description: string | null, privacy: string) => invoke<Playlist>("create_playlist", { title, description, privacy }),
+  addToPlaylist: (playlistId: string, videoId: string) => invoke<string | null>("add_to_playlist", { playlistId, videoId }),
+  removeFromPlaylist: (playlistId: string, playlistItemId: string) => invoke<void>("remove_from_playlist", { playlistId, playlistItemId }),
+  findYoutubeVideoId: (query: string) => invoke<string>("find_youtube_video_id", { query }),
+  spotifyStatus: () => invoke<unknown>("spotify_status"),
+  spotifyAddPlaylist: (url: string) => invoke<Playlist>("spotify_add_playlist", { url }),
+  spotifySetSpDc: (spDc: string) => invoke<void>("spotify_set_sp_dc", { spDc }),
+  spotifyRedirectUri: () => invoke<string>("spotify_redirect_uri"),
+  spotifyLogin: (clientId: string, clientSecret: string) => invoke<void>("spotify_login", { clientId, clientSecret }),
+  spotifyLogout: () => invoke<void>("spotify_logout"),
+  spotifyRefreshPlaylist: (id: string) => invoke<void>("spotify_refresh_playlist", { id }),
+  spotifyRemovePlaylist: (id: string) => invoke<Playlist[]>("spotify_remove_playlist", { id }),
+  spotifyLibrary: () => invoke<Playlist[]>("spotify_library"),
+  spotifyPlaylist: (playlistId: string) => invoke<Track[]>("spotify_playlist", { playlistId }),
+  syncList: () => invoke<SyncLink[]>("sync_list"),
+  syncUpsert: (link: SyncLink) => invoke<SyncLink[]>("sync_upsert", { link }),
+  syncRemove: (id: string) => invoke<SyncLink[]>("sync_remove", { id }),
+  syncNow: (id: string) => invoke<number>("sync_now", { id }),
+  googleRefreshPermissions: () => invoke<AuthStatus>("google_refresh_permissions"),
+  getSupabaseConfig: () => invoke<{ supabaseUrl: string | null; supabaseAnonKey: string | null }>("get_supabase_config"),
+  setSupabaseConfig: (supabaseUrl: string | null, supabaseAnonKey: string | null) => invoke<void>("set_supabase_config", { supabaseUrl, supabaseAnonKey }),
+  checkUpdate: () => invoke<UpdateInfo>("check_update"),
+  installUpdate: (downloadUrl: string) => invoke<void>("install_update", { downloadUrl }),
+  openUrl: (url: string) => invoke<void>("open_external", { url }),
+};
+
+export interface UpdateInfo { hasUpdate: boolean; version: string; currentVersion: string; notes: string; downloadUrl: string | null; releaseUrl: string | null; }
+
+export function errorMessage(error: unknown): string {
+  if (typeof error === "string") return error;
+  if (error instanceof Error) return error.message;
+  return String(error ?? "Неизвестная ошибка");
+}
+
+export function humanizeError(raw: string): string {
+  const text = raw.replace(/^Error:\s*/i, "").trim();
+  if (text.startsWith("YTDLP_MISSING:")) {
+    return text.replace("YTDLP_MISSING:", "").trim();
+  }
+  if (text.startsWith("NO_CREDENTIALS:")) {
+    return text.replace("NO_CREDENTIALS:", "").trim();
+  }
+  if (text.startsWith("SESSION_EXPIRED:")) {
+    return text.replace("SESSION_EXPIRED:", "").trim();
+  }
+  return text;
+}
