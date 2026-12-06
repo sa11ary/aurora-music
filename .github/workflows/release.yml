@@ -1,45 +1,4 @@
-name: release
-
-on:
-  push:
-    tags:
-      - "v*"
-
-permissions:
-  contents: write
-
-jobs:
-  build-windows:
-    runs-on: windows-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-msvc
-
-      # npm install (does NOT require package-lock.json)
-      - name: Install frontend dependencies
-        run: npm install
-
-      # Release binary only — no bundling, no signing keys required.
-      - name: Build release exe
-        run: npm run tauri build -- --no-bundle
-
-      # Find built exe, copy to aurora-music.exe, publish portable release via gh CLI.
-      - name: Publish GitHub Release
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          $exe = Get-ChildItem -Path "src-tauri/target/release/*.exe" -Recurse | Where-Object { $_.Name -notmatch 'aurora-music\.exe\.(old|new)$' } | Select-Object -First 1
-          if (-not $exe) { throw "No release .exe found in src-tauri/target/release" }
-          Copy-Item $exe.FullName "aurora-music.exe" -Force
-          gh release create "${{ github.ref_name }}" aurora-music.exe --title "Aurora Music ${{ github.ref_name }}" --notes "Portable build" --repo "${{ github.repository }}"
+          $exePath = "src-tauri/target/release/aurora-music.exe"
+          if (-not (Test-Path $exePath)) { throw "aurora-music.exe not found at $exePath" }
+          Copy-Item $exePath "aurora-music.exe" -Force
+          gh release create "${{ github.ref_name }}" aurora-music.exe --title "Aurora Music ${{ github.ref_name }}" --notes "Portable build" --repo "${{ github.repository }}" || gh release upload "${{ github.ref_name }}" aurora-music.exe --clobber --repo "${{ github.repository }}"
