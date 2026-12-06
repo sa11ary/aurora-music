@@ -19,25 +19,27 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
 
+      # npm install (does NOT require package-lock.json)
       - name: Install frontend dependencies
-        run: npm ci
+        run: npm install
 
       # Release binary only — no bundling, no signing keys required.
       - name: Build release exe
         run: npm run tauri build -- --no-bundle
 
+      # Find built exe, copy to aurora-music.exe, publish portable release via gh CLI.
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          name: ${{ github.ref_name }}
-          tag_name: ${{ github.ref_name }}
-          files: src-tauri/target/release/aurora-music.exe
+        shell: pwsh
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $exe = Get-ChildItem -Path "src-tauri/target/release/*.exe" -Recurse | Where-Object { $_.Name -notmatch 'aurora-music\.exe\.(old|new)$' } | Select-Object -First 1
+          if (-not $exe) { throw "No release .exe found in src-tauri/target/release" }
+          Copy-Item $exe.FullName "aurora-music.exe" -Force
+          gh release create "${{ github.ref_name }}" aurora-music.exe --title "Aurora Music ${{ github.ref_name }}" --notes "Portable build" --repo "${{ github.repository }}"
