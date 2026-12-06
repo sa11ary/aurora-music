@@ -14,6 +14,7 @@ import {
 import clsx from "clsx";
 import { Cover } from "./Cover";
 import { PlatformSwitcher } from "./PlatformSwitcher";
+import { WaveIcon } from "./WaveIcon";
 import { CreatePlaylistModal } from "./CreatePlaylistModal";
 import { useLibrary } from "../state/LibraryContext";
 import { initials } from "../lib/format";
@@ -29,10 +30,11 @@ interface SidebarProps {
 }
 
 const NAV = [
+  { id: "wave", label: "Моя волна", icon: WaveIcon },
   { id: "home", label: "Главная", icon: Home },
   { id: "search", label: "Поиск", icon: Search },
   { id: "liked", label: "Мне нравится", icon: Heart },
-    { id: "releases", label: "Новые релизы", icon: Disc3 },
+  { id: "releases", label: "Новые релизы", icon: Disc3 },
 ] as const;
 
 export function Sidebar({

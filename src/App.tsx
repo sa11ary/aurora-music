@@ -5,6 +5,8 @@ import { ToastProvider } from "./state/ToastContext";
 import { LibraryProvider, useLibrary } from "./state/LibraryContext";
 import { PlayerProvider, usePlayer } from "./state/PlayerContext";
 import { JamProvider } from "./state/JamContext";
+import { WaveProvider } from "./state/WaveContext";
+import { MyWaveView } from "./components/MyWaveView";
 import { JamPanel } from "./components/JamPanel";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { useToast } from "./state/ToastContext";
@@ -28,7 +30,9 @@ export default function App() {
       <LibraryProvider>
         <PlayerProvider>
           <JamProvider>
-            <Shell />
+            <WaveProvider>
+              <Shell />
+            </WaveProvider>
           </JamProvider>
         </PlayerProvider>
       </LibraryProvider>
@@ -66,6 +70,13 @@ function Shell() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [setSettingsOpen]);
+
+  // cross-component navigation (e.g. context menu → «Моя волна»)
+  useEffect(() => {
+    const onNav = (e: Event) => { const detail = (e as CustomEvent<View>).detail; if (detail?.type) navigate(detail); };
+    window.addEventListener("aurora:navigate", onNav as EventListener);
+    return () => window.removeEventListener("aurora:navigate", onNav as EventListener);
+  }, [navigate]);
 
   // Liquid Glass toasts: sync results + yt-dlp status.
   useEffect(() => {
@@ -106,6 +117,7 @@ function Shell() {
                 transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
                 className="h-full"
               >
+                {view.type === "wave" && <MyWaveView />}
                 {view.type === "home" && (
                   <Home onOpenPlaylist={(id) => navigate({ type: "playlist", id })} />
                 )}

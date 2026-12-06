@@ -58,6 +58,14 @@ interface PlayerContextValue {
   equalizer: ReturnType<typeof useEqualizer>;
   setPlaybackRate: (rate: number) => void;
   jumpTo: (index: number) => void;
+  /** Append tracks to the end of the current queue (used by infinite «Моя волна»). */
+  appendQueue: (tracks: Track[]) => void;
+  /** Remove a queue entry by index; if it's current, advance to the next. */
+  removeFromQueue: (index: number) => void;
+  /** «Моя волна» infinite-stream mode. */
+  setWaveMode: (on: boolean) => void;
+  /** Register a callback invoked when the wave needs more tracks appended. */
+  setWaveMore: (handler: (() => void) | null) => void;
 }
 
 interface ProgressValue {
@@ -173,6 +181,10 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const [isQueueOpen, setQueueOpen] = useState(false);
+
+  // «Моя волна» infinite-stream mode.
+  const waveModeRef = useRef(false);
+  const waveMoreRef = useRef<(() => void) | null>(null);
 
   const endedRef = useRef<() => void>(() => {});
   const nextRef = useRef<() => void>(() => {});
@@ -302,7 +314,10 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     if (upNext.length > 0) { const t = upNext[0]; upNextRef.current = upNext.slice(1); setUpNextQueueState(upNextRef.current); void loadAndPlay(t); return; }
     if (currentQueue.length === 0) return;
     let target = indexRef.current + 1;
-    if (target >= currentQueue.length) target = 0;
+    if (target >= currentQueue.length) {
+      if (waveModeRef.current) { waveMoreRef.current?.(); return; } // infinite wave: ask for more, don't wrap
+      target = 0;
+    }
     setIndex(target);
     void loadAndPlay(currentQueue[target]);
   }, [loadAndPlay, setIndex]);
@@ -426,6 +441,12 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         audio.currentTime = 0;
         void audio.play();
       }
+      return;
+    }
+    if (waveModeRef.current) {
+      // infinite wave: never stop at the end; fetch more + advance
+      waveMoreRef.current?.();
+      nextRef.current();
       return;
     }
     if (repeatRef.current === "off" && indexRef.current >= currentQueue.length - 1) {
@@ -602,6 +623,31 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
 
   const equalizer = useEqualizer(audioEl);
 
+  const appendQueue = useCallback((tracks: Track[]) => {
+    if (tracks.length === 0) return;
+    const q = [...queueRef.current, ...tracks];
+    originalQueueRef.current = [...originalQueueRef.current, ...tracks];
+    setQueue(q);
+  }, [setQueue]);
+
+  const removeFromQueue = useCallback((index: number) => {
+    const q = queueRef.current.slice();
+    if (index < 0 || index >= q.length) return;
+    q.splice(index, 1);
+    const cur = indexRef.current;
+    setQueue(q);
+    if (index < cur) { setIndex(cur - 1); return; }
+    if (index === cur) {
+      const target = Math.min(cur, q.length - 1);
+      setIndex(target);
+      const nextTrack = q[target];
+      if (nextTrack) void loadAndPlay(nextTrack);
+    }
+  }, [loadAndPlay, setIndex, setQueue]);
+
+  const setWaveMode = useCallback((on: boolean) => { waveModeRef.current = on; }, []);
+  const setWaveMore = useCallback((handler: (() => void) | null) => { waveMoreRef.current = handler; }, []);
+
   const addNext = useCallback((track: Track) => {
     upNextRef.current = [...upNextRef.current, track]; setUpNextQueueState(upNextRef.current);
   }, []);
@@ -639,6 +685,10 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       equalizer,
       setPlaybackRate,
       jumpTo,
+      appendQueue,
+      removeFromQueue,
+      setWaveMode,
+      setWaveMore,
     }),
     [
       track,
@@ -665,6 +715,10 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       toggleShuffle,
       cycleRepeat,
       jumpTo,
+      appendQueue,
+      removeFromQueue,
+      setWaveMode,
+      setWaveMore,
     ],
   );
 

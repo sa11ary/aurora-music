@@ -1,0 +1,174 @@
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { api, errorMessage } from "../lib/api";
+import { usePlayer, usePlayerProgress } from "./PlayerContext";
+import { useToast } from "./ToastContext";
+import type { Track } from "../types";
+import type { WaveFilters, WaveSeed } from "../lib/api";
+
+export const CHARACTERS = ["Всё подряд", "Любимое", "Незнакомое", "Популярное"] as const;
+export const MOODS = ["Бодрое", "Весёлое", "Спокойное", "Грустное"] as const;
+export const ACTIVITIES = ["Просыпаюсь", "В дороге", "Работаю / Учусь", "Тренируюсь", "Вечеринка", "Засыпаю"] as const;
+export const LANGUAGES = ["Все", "На русском", "Иностранные", "Без слов"] as const;
+
+export const DEFAULT_FILTERS: WaveFilters = { character: "Всё подряд", mood: "", activity: "", language: "Все" };
+
+function trackKey(t: { artist: string; title: string }): string { return `${t.artist}::${t.title}`.toLowerCase().trim(); }
+
+// mood -> two colors
+const MOOD_COLORS: Record<string, [string, string]> = {
+  "Бодрое": ["#ff5c5c", "#ff9f43"],   // red/orange
+  "Весёлое": ["#ffd93d", "#ff6f91"],  // yellow/pink
+  "Спокойное": ["#2dd4a7", "#3bb2ff"], // green/teal
+  "Грустное": ["#5b6cff", "#9b6dff"], // blue/violet
+};
+
+interface WaveContextValue {
+  filters: WaveFilters;
+  setFilters: (next: Partial<WaveFilters>) => void;
+  resetFilters: () => void;
+  hasActiveFilters: boolean;
+  running: boolean;
+  loadingMore: boolean;
+  seed: WaveSeed | null;
+  startWave: (seed?: WaveSeed | null) => Promise<void>;
+  stopWave: () => void;
+  shake: () => Promise<void>;
+  likeCurrent: () => void;
+  dislikeCurrent: () => void;
+  burst: number;
+  waveColor: string;
+  waveColor2: string;
+}
+
+const WaveContext = createContext<WaveContextValue | null>(null);
+
+export function WaveProvider({ children }: { children: ReactNode }) {
+  const player = usePlayer();
+  const progressValue = usePlayerProgress();
+  const toast = useToast();
+  const toastRef = useRef(toast.push); toastRef.current = toast.push;
+
+  const [filters, setFiltersState] = useState<WaveFilters>(DEFAULT_FILTERS);
+  const filtersRef = useRef(filters); filtersRef.current = filters;
+  const [running, setRunning] = useState(false);
+  const runningRef = useRef(false); runningRef.current = running;
+  const [loadingMore, setLoadingMore] = useState(false);
+  const loadingMoreRef = useRef(false);
+  const [seed, setSeed] = useState<WaveSeed | null>(null);
+  const seedRef = useRef<WaveSeed | null>(null); seedRef.current = seed;
+  const [burst, setBurst] = useState(0);
+
+  useEffect(() => {
+    void api.waveProfile().then((p) => { if (p?.filters) setFiltersState({ ...DEFAULT_FILTERS, ...p.filters }); }).catch(() => undefined);
+  }, []);
+
+  const appendQueue = player.appendQueue;
+  const apiResolve = api.resolve;
+
+  const ensureMore = useCallback(async () => {
+    if (!runningRef.current || loadingMoreRef.current) return;
+    loadingMoreRef.current = true; setLoadingMore(true);
+    try {
+      const existing = new Set(player.queue.map(trackKey));
+      const exclude = [...existing];
+      const more = await api.waveGenerate(filtersRef.current, seedRef.current, 20, exclude);
+      const fresh = more.filter((t) => !existing.has(trackKey(t)));
+      if (fresh.length > 0) {
+        appendQueue(fresh);
+        // prefetch audio for immediate next track (15s rule: seamless transition)
+        void apiResolve(fresh[0].id).catch(() => undefined);
+      }
+    } catch { /* keep playing; next trigger retries */ }
+    finally { loadingMoreRef.current = false; setLoadingMore(false); }
+  }, [appendQueue, apiResolve, player.queue]);
+
+  const ensureMoreRef = useRef(ensureMore); ensureMoreRef.current = ensureMore;
+  useEffect(() => {
+    player.setWaveMore(() => { void ensureMoreRef.current(); });
+    return () => player.setWaveMore(null);
+  }, [player]);
+
+  // append + prefetch when 15 seconds remain OR at last queued track
+  const { progress, duration } = progressValue;
+  useEffect(() => {
+    if (!running || !player.isPlaying) return;
+    const remaining = duration > 0 ? duration - progress : Infinity;
+    const nearEnd = duration > 0 && remaining <= 15;
+    const atLast = player.queue.length > 0 && player.index >= player.queue.length - 1;
+    if (nearEnd || atLast) void ensureMore();
+  }, [running, player.isPlaying, progress, duration, player.index, player.queue.length, ensureMore]);
+
+  // record recently played (drives taste + exclusion)
+  const lastRecordedRef = useRef<string | null>(null);
+  useEffect(() => {
+    const t: Track | null = player.track; if (!t || !running) return;
+    const k = trackKey(t); if (lastRecordedRef.current === k) return; lastRecordedRef.current = k;
+    void api.waveRecord(t.artist, t.title, "play", t.id).catch(() => undefined);
+  }, [player.track, running]);
+
+  const startWave = useCallback(async (waveSeed?: WaveSeed | null) => {
+    const s = waveSeed ?? null;
+    setSeed(s); seedRef.current = s;
+    setRunning(true); runningRef.current = true;
+    player.setWaveMode(true);
+    player.clearUpNext();
+    lastRecordedRef.current = null;
+    try {
+      const tracks = await api.waveGenerate(filtersRef.current, s, 24, []);
+      if (tracks.length === 0) toastRef.current("Не удалось собрать поток. Попробуйте обновить.", "info");
+      if (tracks.length > 0) {
+        player.playFrom(tracks, 0);
+        void apiResolve(tracks[1]?.id ?? tracks[0].id).catch(() => undefined);
+      }
+    } catch (e) { toastRef.current(errorMessage(e), "error"); }
+  }, [apiResolve, player]);
+
+  const stopWave = useCallback(() => { setRunning(false); runningRef.current = false; player.setWaveMode(false); }, [player]);
+  const shake = useCallback(async () => { await startWave(seedRef.current); }, [startWave]);
+
+  const setFilters = useCallback((next: Partial<WaveFilters>) => {
+    setFiltersState((prev) => { const merged = { ...prev, ...next }; void api.waveSetFilters(merged).catch(() => undefined); return merged; });
+  }, []);
+
+  const resetFilters = useCallback(() => { setFiltersState(DEFAULT_FILTERS); void api.waveSetFilters(DEFAULT_FILTERS).catch(() => undefined); }, []);
+
+  const likeCurrent = useCallback(() => {
+    const t = player.track; if (!t) return;
+    void api.waveRecord(t.artist, t.title, "like", t.id).catch(() => undefined);
+    setBurst((b) => b + 1);
+    toastRef.current("❤️ Добавлено во вкус Моей волны", "success");
+  }, [player.track]);
+
+  const dislikeCurrent = useCallback(() => {
+    const t = player.track; if (!t) return;
+    const idx = player.index;
+    void api.waveRecord(t.artist, t.title, "dislike", t.id).catch(() => undefined);
+    void api.waveRecord(t.artist, t.title, "skip", t.id).catch(() => undefined);
+    player.removeFromQueue(idx); // skip + exclude current
+    void ensureMore();
+  }, [ensureMore, player]);
+
+  const [waveColor, waveColor2] = useMemo(() => {
+    const mood = MOOD_COLORS[filters.mood];
+    const palette = player.palette?.[0];
+    const palette2 = player.palette?.[1] ?? player.palette?.[0];
+    const trackColor = palette ? `rgb(${palette[0]},${palette[1]},${palette[2]})` : "#ff8fa6";
+    const trackColor2 = palette2 ? `rgb(${palette2[0]},${palette2[1]},${palette2[2]})` : trackColor;
+    return mood ?? [trackColor, trackColor2];
+  }, [filters.mood, player.palette]);
+
+  const hasActiveFilters = filters.character !== "Всё подряд" || filters.mood !== "" || filters.activity !== "" || filters.language !== "Все";
+
+  const value = useMemo<WaveContextValue>(() => ({
+    filters, setFilters, resetFilters, hasActiveFilters, running, loadingMore, seed,
+    startWave, stopWave, shake, likeCurrent, dislikeCurrent, burst, waveColor, waveColor2,
+  }), [filters, setFilters, resetFilters, hasActiveFilters, running, loadingMore, seed, startWave, stopWave, shake, likeCurrent, dislikeCurrent, burst, waveColor, waveColor2]);
+
+  return <WaveContext.Provider value={value}>{children}</WaveContext.Provider>;
+}
+
+export function useWave(): WaveContextValue {
+  const ctx = useContext(WaveContext);
+  if (!ctx) throw new Error("useWave должен использоваться внутри WaveProvider");
+  return ctx;
+}

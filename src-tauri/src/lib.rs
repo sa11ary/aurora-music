@@ -8,6 +8,7 @@ mod models;
 mod state;
 mod tray;
 mod updater;
+mod wave_engine;
 mod youtube;
 mod ytdlp;
 
@@ -147,6 +148,11 @@ pub fn run() {
             commands::add_to_playlist,
             commands::remove_from_playlist,
             commands::find_youtube_video_id,
+            wave_engine::wave_generate,
+            wave_engine::wave_record,
+            wave_engine::wave_profile,
+            wave_engine::wave_reset,
+            wave_engine::wave_set_filters,
         ])
         .run(tauri::generate_context!())
         .expect("Ошибка запуска Aurora Music");

@@ -43,6 +43,7 @@ export interface AuthStatus {
 export type RGB = [number, number, number];
 
 export type View =
+  | { type: "wave" }
   | { type: "home" }
   | { type: "search" }
   | { type: "liked" }

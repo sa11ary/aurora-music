@@ -3,6 +3,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { motion } from "framer-motion";
 import { Disc3, RefreshCw } from "lucide-react";
 import { usePlayer } from "../state/PlayerContext";
+import { useWave } from "../state/WaveContext";
+import { WaveIcon } from "./WaveIcon";
 import { Cover } from "./Cover";
 import type { Track } from "../types";
 
@@ -20,6 +22,7 @@ type Filter = "all" | "single" | "album";
 
 export function NewReleasesView() {
   const player = usePlayer();
+  const wave = useWave();
   const [items, setItems] = useState<ReleaseItem[]>([]);
   const [filter, setFilter] = useState<Filter>("all");
   const [loading, setLoading] = useState(true);
@@ -54,9 +57,11 @@ export function NewReleasesView() {
 
         <div className="mt-5 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
           {items.map((it, i) => (
-            <motion.button key={`${it.source}-${it.id}-${i}`} type="button" onClick={() => playTrack(it)} whileHover={{ scale: 1.03 }} whileTap={{ scale: 0.97 }} className="liquid-glass-inner flex flex-col gap-2 rounded-2xl p-3 text-left">
+            <motion.button key={`${it.source}-${it.id}-${i}`} type="button" onClick={() => playTrack(it)}
+              onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); void wave.startWave({ kind: "artist", artist: it.artist, title: "", trackId: "" }); window.dispatchEvent(new CustomEvent("aurora:navigate", { detail: { type: "wave" } })); }} whileHover={{ scale: 1.03 }} whileTap={{ scale: 0.97 }} className="liquid-glass-inner flex flex-col gap-2 rounded-2xl p-3 text-left">
               <Cover src={it.cover} alt={it.title} className="h-28 w-full" rounded="rounded-xl" />
               <div className="truncate text-[13px] font-semibold text-white">{it.title}</div>
+              <button type="button" onClick={(e) => { e.stopPropagation(); void wave.startWave({ kind: "artist", artist: it.artist, title: "", trackId: "" }); window.dispatchEvent(new CustomEvent("aurora:navigate", { detail: { type: "wave" } })); }} className="flex items-center gap-1 text-[10px] text-white/45 hover:text-[#ff8fa6]"><WaveIcon className="h-3 w-3" />Моя волна</button>
               <div className="truncate text-[11px] text-white/45">{it.artist}{it.albumType ? ` · ${it.albumType}` : ""}</div>
             </motion.button>
           ))}

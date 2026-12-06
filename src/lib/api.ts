@@ -50,7 +50,24 @@ export const api = {
   getLyrics: (artist: string, title: string) => invoke<{ syncedLyrics?: string | null; plainLyrics?: string | null }>("get_lyrics", { artist, title }),
   installUpdate: (downloadUrl: string) => invoke<void>("install_update", { downloadUrl }),
   openUrl: (url: string) => invoke<void>("open_external", { url }),
+  // «Моя волна» — бесплатный движок рекомендаций (без YouTube API квоты)
+  waveGenerate: (filters: WaveFilters, seed: WaveSeed | null, count: number, exclude: string[]) =>
+    invoke<Track[]>("wave_generate", { filters, seed, count, exclude }),
+  waveRecord: (artist: string, title: string, kind: "like" | "dislike" | "play" | "skip", trackId?: string) =>
+    invoke<void>("wave_record", { artist, title, kind, trackId }),
+  waveProfile: () => invoke<WaveProfile>("wave_profile"),
+  waveReset: () => invoke<void>("wave_reset"),
+  waveSetFilters: (filters: WaveFilters) => invoke<void>("wave_set_filters", { filters }),
 };
+
+export interface WaveFilters { character: string; mood: string; activity: string; language: string; }
+export interface WaveSeed { kind: "track" | "artist" | "none"; artist: string; title: string; trackId?: string; }
+export interface WaveProfile {
+  likedArtists: string[]; likedTracks: { artist: string; title: string }[];
+  dislikedArtists: string[]; dislikedTracks: { artist: string; title: string }[];
+  recentlyPlayed: { artist: string; title: string; at: number }[];
+  artistWeights: Record<string, number>; filters: WaveFilters;
+}
 
 export interface UpdateInfo { hasUpdate: boolean; version: string; currentVersion: string; notes: string; downloadUrl: string | null; releaseUrl: string | null; }
 

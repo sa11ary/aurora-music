@@ -199,3 +199,12 @@ pub async fn spotify_browse_new_releases(state: &AppState) -> Result<Value, Stri
     let token = access_token(state).await.ok();
     spotify_get_auth(state, &format!("{SPOTIFY_API}/browse/new-releases?limit=30"), token.as_deref()).await
 }
+
+
+/// Public Spotify GET for wave_engine (best-effort; errors bubble up).
+pub async fn spotify_get_public(state: &AppState, url: &str) -> Result<Value, String> {
+    let token = access_token(state).await.ok();
+    spotify_get_auth(state, url, token.as_deref()).await
+}
+
+

@@ -44,6 +44,7 @@ export function useEqualizer(audio: HTMLAudioElement | null) {
   const ctxRef = useRef<AudioContext | null>(null);
   const filtersRef = useRef<BiquadFilterNode[]>([]);
   const sourceRef = useRef<MediaElementAudioSourceNode | null>(null);
+  const analyserRef = useRef<AnalyserNode | null>(null);
   const [ready, setReady] = useState(false);
 
   // Build AudioContext + 10-band filter chain once, when audio exists.
@@ -61,6 +62,8 @@ export function useEqualizer(audio: HTMLAudioElement | null) {
         f.gain.value = settings.bands[i] ?? 0;
         return f;
       });
+      // analyser taps source for visualization (non-destructive)
+      const analyser = ctx.createAnalyser(); analyser.fftSize = 256; source.connect(analyser); analyserRef.current = analyser;
       // connect chain: source -> f0 -> f1 ... -> f9 -> destination
       source.connect(filters[0]);
       for (let i = 0; i < filters.length - 1; i++) filters[i].connect(filters[i + 1]);
@@ -98,5 +101,6 @@ export function useEqualizer(audio: HTMLAudioElement | null) {
     persist({ ...settings, preset, bands: [...(EQ_PRESETS[preset] ?? EQ_PRESETS.Flat)] });
   }, [persist, settings]);
 
-  return useMemo(() => ({ settings, ready, setEnabled, setBand, setPreset, bands: settings.bands, presets: Object.keys(EQ_PRESETS) }), [settings, ready, setEnabled, setBand, setPreset]);
+  const analyser = analyserRef.current;
+  return useMemo(() => ({ settings, ready, setEnabled, setBand, setPreset, bands: settings.bands, presets: Object.keys(EQ_PRESETS), analyser }), [settings, ready, setEnabled, setBand, setPreset, analyser]);
 }
