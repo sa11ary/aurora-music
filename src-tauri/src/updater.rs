@@ -108,8 +108,8 @@ pub async fn install_update(app: &AppHandle, http: &reqwest::Client, download_ur
         return Err(e.to_string());
     }
 
-    // launch updated app, then exit current process
-    std::process::Command::new(&current).spawn().map_err(|e| e.to_string())?;
+    // launch updated app, then exit current process (hidden, no console window)
+    crate::ytdlp::no_window_std(std::process::Command::new(&current)).spawn().map_err(|e| e.to_string())?;
     std::process::exit(0);
 }
 

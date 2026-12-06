@@ -1,4 +1,5 @@
 use std::{
+    ffi::OsString,
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -9,7 +10,76 @@ use tokio::process::Command;
 
 use crate::state::AppState;
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// Windows `CREATE_NO_WINDOW`: never open a console window for child processes.
+pub const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+/// App-data directory `%APPDATA%\com.aurora.music` (Windows).
+fn app_data_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    { std::env::var_os("APPDATA").map(PathBuf::from).map(|a| a.join("com.aurora.music")) }
+    #[cfg(not(target_os = "windows"))]
+    { std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share"))).map(|a| a.join("com.aurora.music")) }
+}
+
+/// Resolve the `yt-dlp` binary.
+/// Priority: `AURORA_YTDLP` override → app-data `yt-dlp.exe` → app-data `bin/yt-dlp.exe`
+/// → app/exe dir → system `PATH`. NOTE: yt-dlp shims (e.g. `WinGet\Links\yt-dlp.exe`)
+/// are still safe because `ytdlp_command()` hides the console window.
+fn resolve_ytdlp_binary() -> OsString {
+    if let Some(explicit) = std::env::var_os("AURORA_YTDLP") {
+        if Path::new(&explicit).is_file() { return explicit; }
+    }
+    if let Some(dir) = app_data_dir() {
+        for candidate in [dir.join("yt-dlp.exe"), dir.join("bin").join("yt-dlp.exe"), dir.join("yt-dlp"), dir.join("bin").join("yt-dlp")] {
+            if candidate.is_file() { return candidate.into_os_string(); }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for candidate in [dir.join("yt-dlp.exe"), dir.join("resources").join("yt-dlp.exe"), dir.join("yt-dlp"), dir.join("resources").join("yt-dlp")] {
+                if candidate.is_file() { return candidate.into_os_string(); }
+            }
+        }
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let candidate = Path::new(&local).join("Microsoft").join("WinGet").join("Links").join("yt-dlp.exe");
+        if candidate.is_file() { return candidate.into_os_string(); }
+    }
+    if let Some(p) = which("yt-dlp.exe") { return p.into_os_string(); }
+    if let Some(p) = which("yt-dlp") { return p.into_os_string(); }
+    OsString::from(if cfg!(target_os = "windows") { "yt-dlp.exe" } else { "yt-dlp" })
+}
+
+/// Apply hidden-background flags: null stdin + `CREATE_NO_WINDOW` on Windows.
+fn no_window_tokio(mut cmd: Command) -> Command {
+    cmd.stdin(Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        // tokio re-exports `std::os::windows::process::CommandExt` semantics.
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+/// Apply hidden-background flags to a `std::process::Command`.
+pub fn no_window_std(mut cmd: std::process::Command) -> std::process::Command {
+    cmd.stdin(Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+/// Single shared constructor for `yt-dlp` child processes.
+///
+/// - On Windows (`target_os = "windows"`): always `.creation_flags(0x08000000)`
+///   (`CREATE_NO_WINDOW` via `std::os::windows::process::CommandExt`) +
+///   `.stdin(Stdio::null())`, so neither `yt-dlp.exe` nor a `WinGet` shim opens a console.
+/// - Prefers a local `yt-dlp.exe` in app data `%APPDATA%\com.aurora.music\yt-dlp.exe`
+///   (then `...\bin\yt-dlp.exe`), only falling back to `yt-dlp` from `PATH`.
+pub fn ytdlp_command() -> Command { no_window_tokio(Command::new(resolve_ytdlp_binary())) }
 const AUDIO_EXTS: [&str; 7] = ["m4a", "webm", "opus", "mp3", "ogg", "aac", "mp4"];
 
 fn which(name: &str) -> Option<PathBuf> {
@@ -49,6 +119,11 @@ pub fn find_binary(app: &AppHandle) -> Option<PathBuf> {
     }
 
     if let Ok(appdata) = app.path().app_data_dir() {
+        // prefer app-data root `yt-dlp.exe`, then `bin\yt-dlp.exe`
+        let root_candidate = appdata.join("yt-dlp.exe");
+        if root_candidate.is_file() {
+            return Some(root_candidate);
+        }
         let candidate = appdata.join("bin").join("yt-dlp.exe");
         if candidate.is_file() {
             return Some(candidate);
@@ -150,12 +225,12 @@ pub async fn resolve(state: &AppState, video_id: &str) -> Result<String, String>
         return Ok(path.to_string_lossy().to_string());
     }
 
-    let binary = ensure_binary(state, None).await.ok_or("YTDLP_MISSING: yt-dlp not found and auto-download failed")?;
+    let _binary = ensure_binary(state, None).await.ok_or("YTDLP_MISSING: yt-dlp not found and auto-download failed")?;
 
     let output_template = state.audio_dir.join(format!("{video_id}.%(ext)s"));
     let watch_url = format!("https://www.youtube.com/watch?v={video_id}");
 
-    let mut cmd = Command::new(&binary);
+    let mut cmd = ytdlp_command();
     cmd.arg("--no-playlist")
         .arg("--no-progress")
         .arg("--no-warnings")
@@ -242,9 +317,9 @@ pub async fn find_youtube_video_id(state: &crate::state::AppState, cache_key: &s
     let mut cache: std::collections::HashMap<String, String> = std::fs::read_to_string(&cache_path).ok().and_then(|r| serde_json::from_str(&r).ok()).unwrap_or_default();
     if let Some(hit) = cache.get(cache_key) { if !hit.is_empty() { return Ok(hit.clone()); } }
 
-    let binary = ensure_binary(state, None).await.ok_or("YTDLP_MISSING")?;
+    let _binary = ensure_binary(state, None).await.ok_or("YTDLP_MISSING")?;
     let search = format!("ytsearch1:{query}");
-    let output = tokio::process::Command::new(&binary)
+    let output = ytdlp_command()
         .arg(&search).arg("--get-id").arg("--no-playlist").arg("--skip-download").arg("--no-warnings")
         .output().await.map_err(|e| e.to_string())?;
     let id = String::from_utf8_lossy(&output.stdout).trim().lines().next().unwrap_or("").trim().to_string();
