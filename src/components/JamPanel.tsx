@@ -63,7 +63,7 @@ export function JamPanel() {
                   <div className="liquid-glass-inner rounded-xl p-3">
                     <div className="mb-1 text-[10px] uppercase tracking-[0.16em] text-white/40">Код комнаты</div>
                     <div className="flex items-center justify-between"><span className="text-[18px] font-bold tracking-[0.12em] text-white">{jam.code}</span><button type="button" onClick={() => void jam.copyCode()} className="flex items-center gap-1 rounded-md bg-white/[0.08] px-2 py-1 text-[11px] text-white/80 hover:bg-white/[0.14]"><Copy className="h-3 w-3" />Копировать</button></div>
-                    <div className={"mt-1 text-[10.5px] " + (jam.connStatus === "SUBSCRIBED" ? "text-[#1ed760]" : "text-white/40")}>{jam.connStatus === "SUBSCRIBED" ? `В комнате • ${jam.members.length} участников` : jam.connError ? `Ошибка подключения: ${jam.connError}` : "Подключение к серверу..."}</div>
+                    <div className={"mt-1 text-[10.5px] " + (jam.connStatus === "SUBSCRIBED" || jam.connStatus === "SYNCED" ? "text-[#1ed760]" : "text-white/40")}>{jam.connStatus === "SYNCED" ? `Синхронизировано • ${jam.members.length} участников` : (jam.connStatus === "SUBSCRIBED" ? `В комнате • ${jam.members.length} участников` : (jam.connError ? `Ошибка подключения: ${jam.connError}` : "Подключение к серверу..."))}</div>
                     <div className="mt-1 text-[10.5px] text-white/40">задержка {Math.round(jam.latencyMs)} мс · смещение часов {Math.round(jam.clockOffset)} мс</div>
                   </div>
 

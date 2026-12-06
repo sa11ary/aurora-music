@@ -4,8 +4,8 @@ import { api } from "../lib/api";
 import { usePlayer } from "./PlayerContext";
 import type { Track } from "../types";
 
-const DRIFT_TOLERANCE_S = 0.15; // 150 ms
-const HEARTBEAT_MS = 5000; // every 5 s
+const DRIFT_TOLERANCE_S = 0.3; // 300 ms
+const HEARTBEAT_MS = 4000; // every 4 s
 const PREPARE_LEAD_MS = 1800; // startAtHostTime = now + 1.8s
 
 type ControlMode = "all" | "host";
@@ -91,13 +91,16 @@ export function JamProvider({ children }: { children: ReactNode }) {
   const heartbeatTimer = useRef<number | undefined>(undefined);
   const prepareTimers = useRef<number[]>([]);
 
-  const ready = (supabaseUrl.trim() || DEFAULT_SUPABASE_URL).length > 0 && (supabaseAnonKey.trim() || DEFAULT_SUPABASE_ANON_KEY).length > 0;
+  const ready = (supabaseUrl.trim() || DEFAULT_SUPABASE_URL).length > 0 && ((supabaseAnonKey.trim() && !supabaseAnonKey.startsWith("sb_publishable_") ? supabaseAnonKey.trim() : DEFAULT_SUPABASE_ANON_KEY)).length > 0;
 
-  useEffect(() => { void api.getSupabaseConfig().then((c) => { setSupabaseUrl(normalizeSupabaseUrl(c.supabaseUrl ?? DEFAULT_SUPABASE_URL) || DEFAULT_SUPABASE_URL); setSupabaseAnonKey(c.supabaseAnonKey ?? DEFAULT_SUPABASE_ANON_KEY); }).catch(() => undefined); }, []);
+  useEffect(() => { void api.getSupabaseConfig().then((c) => { const savedUrl = normalizeSupabaseUrl(c.supabaseUrl ?? "");
+    const savedKey = c.supabaseAnonKey ?? "";
+    setSupabaseUrl(savedUrl && !savedUrl.includes("sb_publishable_") ? savedUrl : DEFAULT_SUPABASE_URL);
+    setSupabaseAnonKey(savedKey && !savedKey.startsWith("sb_publishable_") ? savedKey : DEFAULT_SUPABASE_ANON_KEY); }).catch(() => undefined); }, []);
 
   const setSupabaseConfig = useCallback(async (url: string, anonKey: string) => {
-    setSupabaseUrl(normalizeSupabaseUrl(url)); setSupabaseAnonKey(anonKey);
-    await api.setSupabaseConfig(normalizeSupabaseUrl(url) || null, anonKey.trim() || null).catch(() => undefined);
+    const cleanUrl = normalizeSupabaseUrl(url); setSupabaseUrl(cleanUrl || DEFAULT_SUPABASE_URL); setSupabaseAnonKey(anonKey.startsWith("sb_publishable_") ? DEFAULT_SUPABASE_ANON_KEY : (anonKey.trim() || DEFAULT_SUPABASE_ANON_KEY));
+    await api.setSupabaseConfig(normalizeSupabaseUrl(url) || DEFAULT_SUPABASE_URL, anonKey.startsWith("sb_publishable_") ? DEFAULT_SUPABASE_ANON_KEY : (anonKey.trim() || DEFAULT_SUPABASE_ANON_KEY)).catch(() => undefined);
   }, []);
 
   const send = useCallback((event: string, payload: unknown) => {
@@ -160,35 +163,43 @@ export function JamProvider({ children }: { children: ReactNode }) {
     window.setTimeout(() => { applyingRemoteRef.current = false; }, PREPARE_LEAD_MS + 500);
   }, [scheduleStart]);
 
-  const applySyncState = useCallback((payload: { track?: Track | null; position?: number; isPlaying?: boolean; queue?: Track[]; index?: number }) => {
-    if (!payload) return; applyingRemoteRef.current = true;
+  const applySyncState = useCallback((payload: { track?: Track | null; position?: number; isPlaying?: boolean; queue?: Track[]; index?: number; sentAt?: number }) => {
+    if (!payload) return; applyingRemoteRef.current = true; setConnStatus("SYNCED");
     const p = playerRef.current;
     const q = payload.queue && payload.queue.length > 0 ? payload.queue : (payload.track ? [payload.track] : []);
     const idx = typeof payload.index === "number" ? payload.index : 0;
     if (q.length > 0) { p.playFrom(q, Math.min(idx, q.length - 1)); }
     window.setTimeout(() => {
       const a = p.getAudio(); if (!a) { applyingRemoteRef.current = false; return; }
-      a.currentTime = payload.position ?? 0;
+      const netLag = payload.sentAt ? Math.max(0,(Date.now()+clockOffsetRef.current-payload.sentAt)/1000) : 0; a.currentTime = Math.max(0, (payload.position ?? 0) + (payload.isPlaying ? netLag : 0));
       if (payload.isPlaying) { void a.play().catch(() => undefined); } else { a.pause(); }
       applyingRemoteRef.current = false;
     }, 300);
   }, []);
 
-  const applyHeartbeat = useCallback((payload: { currentTime: number; isPlaying: boolean; trackId: string }) => {
-    const a = audioNow(); if (!a) return;
-    const expected = payload.currentTime + (payload.isPlaying ? 0 : 0);
-    const drift = a.currentTime - expected;
-    if (Math.abs(drift) > DRIFT_TOLERANCE_S) {
-      // player chasing slightly; correct currentTime
-      applyingRemoteRef.current = true; a.currentTime = Math.max(0, expected); setTimeout(() => { applyingRemoteRef.current = false; }, 50);
-    }
+  const applyQueueSync = useCallback((payload: { queue?: Track[]; index?: number }) => {
+    if (!payload?.queue || payload.queue.length === 0) return; applyingRemoteRef.current = true;
+    playerRef.current.playFrom(payload.queue, typeof payload.index === "number" ? payload.index : playerRef.current.index, );
+    setTimeout(() => { applyingRemoteRef.current = false; }, 50);
   }, []);
 
-  // ---- subscription ----
+  const applyHeartbeat = useCallback((payload: { trackId?: string | null; position?: number; currentTime?: number; isPlaying: boolean; sentAt?: number }) => {
+    const p = playerRef.current; const a = audioNow(); if (!a) return;
+    const raw = payload.position ?? payload.currentTime ?? 0;
+    const netLag = payload.sentAt ? Math.max(0, (Date.now() + clockOffsetRef.current - payload.sentAt) / 1000) : 0;
+    const expected = raw + (payload.isPlaying ? netLag : 0);
+    applyingRemoteRef.current = true;
+    if (payload.isPlaying && a.paused) { void a.play().catch(() => undefined); } else if (!payload.isPlaying && !a.paused) { a.pause(); }
+    const drift = a.currentTime - expected;
+    if (Math.abs(drift) > DRIFT_TOLERANCE_S) { a.currentTime = Math.max(0, expected); }
+    setTimeout(() => { applyingRemoteRef.current = false; }, 50);
+  }, []);
+
+// ---- subscription ----
   const subscribe = useCallback((roomCode: string, host: boolean) => {
     if (!supabaseRef.current) return;
     const me = identityRef.current;
-    const ch = supabaseRef.current.channel(`jam:${roomCode}`, { config: { broadcast: { self: false }, presence: { key: SESSION_ID } } });
+    const rc = roomCode.trim().toUpperCase(); const ch = supabaseRef.current.channel(`jam:${rc}`, { config: { broadcast: { self: false }, presence: { key: SESSION_ID } } });
     channelRef.current = ch;
 
     ch.on("broadcast", { event: "PING" }, ({ payload }) => {
@@ -203,6 +214,8 @@ export function JamProvider({ children }: { children: ReactNode }) {
       setLatencyMs(rtt); setClockOffset(offset); clockOffsetRef.current = offset;
     });
     ch.on("broadcast", { event: "PREPARE_TRACK" }, ({ payload }) => { if (payload?.senderId === SESSION_ID) return; applyPrepareTrack(payload); });
+    ch.on("broadcast", { event: "PLAY_TRACK" }, ({ payload }) => { if (payload?.senderId === SESSION_ID) return; applyPrepareTrack(payload); });
+    ch.on("broadcast", { event: "QUEUE_SYNC" }, ({ payload }) => { if (payload?.senderId === SESSION_ID) return; applyQueueSync(payload); });
     ch.on("broadcast", { event: "PAUSE" }, ({ payload }) => { if (payload?.senderId === SESSION_ID) return; remotePause(payload?.position); });
     ch.on("broadcast", { event: "PLAY" }, ({ payload }) => { if (payload?.senderId === SESSION_ID) return; remotePlay(payload?.position); });
     ch.on("broadcast", { event: "SEEK" }, ({ payload }) => { if (payload?.senderId === SESSION_ID) return; remoteSeek(payload?.position ?? 0); });
@@ -225,6 +238,7 @@ export function JamProvider({ children }: { children: ReactNode }) {
       for (const j of joiners) { if (j.sessionId && j.sessionId === SESSION_ID) continue; void ch.send({ type: "broadcast", event: "SYNC_STATE", payload: { ...payload, to: j.sessionId ?? null } }); }
     });
 
+    ch.on("broadcast", { event: "REQUEST_STATE" }, ({ payload }) => { if (payload?.senderId === SESSION_ID) return; if (!isHostRef.current) return; const p = playerRef.current; const a = p.getAudio(); void ch.send({ type: "broadcast", event: "SYNC_STATE", payload: { track: p.track, position: a?.currentTime ?? 0, isPlaying: p.isPlaying, queue: p.queue, index: p.index, senderId: SESSION_ID, to: payload?.senderId ?? null, sentAt: Date.now() } }); });
     ch.on("presence", { event: "sync" }, () => {
       const state = ch.presenceState() as Record<string, Array<{ name?: string }>>;
       const list: JamMember[] = []; for (const [key, arr] of Object.entries(state)) { const name = arr[0]?.name ?? key; list.push({ userId: key, name }); }
@@ -234,24 +248,33 @@ export function JamProvider({ children }: { children: ReactNode }) {
     void ch.subscribe((status, err) => {
       setConnStatus(status);
       setConnError(status === "CHANNEL_ERROR" || status === "TIMED_OUT" ? (err?.message ?? "ошибка подключения") : null);
-      if (status === "SUBSCRIBED") { setConnError(null); void ch.track({ userId: me.userId, name: me.name, host, sessionId: SESSION_ID }); if (!host) measureClock(); }
+      if (status === "SUBSCRIBED") { setConnError(null); void ch.track({ userId: me.userId, name: me.name, host, sessionId: SESSION_ID, joinedAt: Date.now() }); if (!host) { measureClock(); void ch.send({ type: "broadcast", event: "REQUEST_STATE", payload: { senderId: SESSION_ID } }); } }
     });
   }, [applyHeartbeat, applyPrepareTrack, measureClock, remotePause, remotePlay, remoteSeek, remoteSetRate]);
 
   // ---- public actions ----
+  // WebView2 autoplay unlock on user gesture (create/join room).
+  const unlockAudio = useCallback(() => {
+    try { const a = playerRef.current.getAudio(); if (a) { a.load(); } } catch { /* ignore */ }
+    try {
+      const Ctx = (window as unknown as { AudioContext?: typeof AudioContext; webkitAudioContext?: typeof AudioContext }).AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (Ctx) { const ctx = new Ctx(); void ctx.resume(); }
+    } catch { /* ignore */ }
+  }, []);
+
   const createRoom = useCallback(() => {
-    if (!ready) return; const roomCode = randomCode(); setIsHost(true); isHostRef.current = true; setCode(roomCode); setActive(true); activeRef.current = true; setControlModeState("host");
-    supabaseRef.current = createClient(normalizeSupabaseUrl(supabaseUrl) || DEFAULT_SUPABASE_URL, supabaseAnonKey.trim() || DEFAULT_SUPABASE_ANON_KEY);
+    if (!ready) return; unlockAudio(); const roomCode = randomCode(); setIsHost(true); isHostRef.current = true; setCode(roomCode); setActive(true); activeRef.current = true; setControlModeState("host");
+    supabaseRef.current = createClient(normalizeSupabaseUrl(supabaseUrl) || DEFAULT_SUPABASE_URL, (supabaseAnonKey.trim() && !supabaseAnonKey.startsWith("sb_publishable_") ? supabaseAnonKey.trim() : DEFAULT_SUPABASE_ANON_KEY));
     subscribe(roomCode, true);
     // host heartbeat every 5s
     window.clearInterval(heartbeatTimer.current);
-    heartbeatTimer.current = window.setInterval(() => { const p = playerRef.current; const a = p.getAudio(); send("HEARTBEAT", { currentTime: a?.currentTime ?? 0, isPlaying: p.isPlaying, trackId: p.track?.id ?? null }); }, HEARTBEAT_MS);
+    heartbeatTimer.current = window.setInterval(() => { const p = playerRef.current; const a = p.getAudio(); send("HEARTBEAT", { trackId: p.track?.id ?? null, position: a?.currentTime ?? 0, isPlaying: p.isPlaying, sentAt: Date.now() }); }, HEARTBEAT_MS);
   }, [ready, send, subscribe, supabaseUrl, supabaseAnonKey]);
 
   const joinRoom = useCallback((roomCode: string) => {
-    if (!ready) return; const rc = roomCode.trim().toUpperCase(); if (!rc) return;
+    if (!ready) return; unlockAudio(); const rc = roomCode.trim().toUpperCase(); if (!rc) return;
     setIsHost(false); isHostRef.current = false; setCode(rc); setActive(true); activeRef.current = true;
-    supabaseRef.current = createClient(normalizeSupabaseUrl(supabaseUrl) || DEFAULT_SUPABASE_URL, supabaseAnonKey.trim() || DEFAULT_SUPABASE_ANON_KEY);
+    supabaseRef.current = createClient(normalizeSupabaseUrl(supabaseUrl) || DEFAULT_SUPABASE_URL, (supabaseAnonKey.trim() && !supabaseAnonKey.startsWith("sb_publishable_") ? supabaseAnonKey.trim() : DEFAULT_SUPABASE_ANON_KEY));
     subscribe(rc, false);
   }, [ready, subscribe, supabaseUrl, supabaseAnonKey]);
 
@@ -272,9 +295,11 @@ export function JamProvider({ children }: { children: ReactNode }) {
     if (!activeRef.current || !canControl() || applyingRemoteRef.current) return;
     // find YouTube videoId (Spotify `spotify::...` resolves via YouTube search on receivers)
     let videoId = track.id; if (videoId.startsWith("spotify::")) { /* receivers resolve `spotify::artist::title`? use title search */ }
-    if (isHostRef.current && opts?.prepare !== false) {
-      send("PREPARE_TRACK", { videoId, title: track.title, artist: track.artist, cover: track.cover, duration: track.duration, startAtHostTime: Date.now() + PREPARE_LEAD_MS });
-    } else { send("PREPARE_TRACK", { videoId, title: track.title, artist: track.artist, cover: track.cover, duration: track.duration, startAtHostTime: Date.now() + PREPARE_LEAD_MS }); }
+    const payload = { videoId, track, title: track.title, artist: track.artist, cover: track.cover, duration: track.duration, position: 0, sentAt: Date.now(), startAtHostTime: Date.now() + PREPARE_LEAD_MS };
+    send("PLAY_TRACK", payload);
+    send("PREPARE_TRACK", payload);
+    send("QUEUE_SYNC", { queue: playerRef.current.queue, index: playerRef.current.index, senderId: SESSION_ID });
+    void opts;
   }, [canControl, send]);
   const notifyQueueAdd = useCallback((track: Track) => { if (!activeRef.current || !canControl() || applyingRemoteRef.current) return; send("QUEUE_ADD", { track }); }, [canControl, send]);
 
@@ -285,6 +310,14 @@ export function JamProvider({ children }: { children: ReactNode }) {
     setSupabaseConfig, createRoom, joinRoom, leaveRoom, setControlMode, copyCode,
     notifyPlay, notifyPause, notifySeek, notifyTrackChange, notifyQueueAdd, canControl,
   }), [ready, active, code, isHost, members, controlMode, latencyMs, clockOffset, supabaseUrl, supabaseAnonKey, connStatus, connError, setSupabaseConfig, createRoom, joinRoom, leaveRoom, setControlMode, copyCode, notifyPlay, notifyPause, notifySeek, notifyTrackChange, notifyQueueAdd, canControl]);
+
+  // Connect PlayerContext + JamContext: broadcast track/play changes from any allowed participant.
+  const prevTrackRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!activeRef.current || applyingRemoteRef.current || !canControl()) { prevTrackRef.current = player.track?.id ?? null; return; }
+    if (player.track && player.track.id !== prevTrackRef.current) { notifyTrackChange(player.track); }
+    prevTrackRef.current = player.track?.id ?? null;
+  }, [player.track, canControl, notifyTrackChange]);
 
   return <JamContext.Provider value={value}>{children}</JamContext.Provider>;
 }
