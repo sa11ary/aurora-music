@@ -189,7 +189,10 @@ pub fn open_external(url: String) -> Result<(), String> {
         || host == "developers.google.com"
         || host == "support.google.com"
         || host == "myaccount.google.com"
-        || host == "github.com";
+        || host == "github.com"
+        || host == "developer.spotify.com"
+        || host == "open.spotify.com"
+        || host.ends_with(".spotify.com");
     if !allowed {
         return Err("Этот домен не разрешён.".into());
     }
@@ -425,3 +428,66 @@ pub async fn check_update(state: State<'_, AppState>) -> Result<crate::updater::
 
 #[tauri::command]
 pub async fn install_update(app: AppHandle, state: State<'_, AppState>, download_url: String) -> Result<(), String> { crate::updater::install_update(&app, &state.http, &download_url).await }
+
+#[tauri::command]
+pub async fn get_lyrics(artist: String, title: String) -> Result<serde_json::Value, String> {
+    let artist_c = clean_query(&artist); let title_c = clean_query(&title);
+    let client = reqwest::Client::builder().user_agent("AuroraMusic/0.1").build().map_err(|e| e.to_string())?;
+    let url = format!("https://lrclib.net/api/get?artist_name={}&track_name={}", urlencoding(&artist_c), urlencoding(&title_c));
+    if let Ok(res) = client.get(&url).send().await { if res.status().is_success() { if let Ok(j)=res.json::<serde_json::Value>().await { return Ok(j); } } }
+    let q = format!("{} {}", artist_c, title_c);
+    let url2 = format!("https://lrclib.net/api/search?q={}", urlencoding(&q));
+    if let Ok(res) = client.get(&url2).send().await { if let Ok(arr)=res.json::<Vec<serde_json::Value>>().await { if let Some(first)=arr.into_iter().next() { return Ok(first); } } }
+    Ok(serde_json::json!({ "syncedLyrics": null, "plainLyrics": null }))
+}
+
+fn clean_query(s: &str) -> String { let mut out=s.to_string(); for marker in ["(official video)","(official music video)","[official video]","[lyrics]","(lyrics)","[audio]","(audio)","official video","official music video"] { let lower=out.to_lowercase(); if let Some(pos)=lower.find(marker){ out.truncate(pos); } } out.trim().to_string() }
+fn urlencoding(s: &str) -> String { url::form_urlencoded::byte_serialize(s.as_bytes()).collect() }
+
+#[tauri::command]
+pub async fn new_releases(state: tauri::State<'_, AppState>, kind: String) -> Result<Vec<serde_json::Value>, String> {
+    let client = reqwest::Client::builder().user_agent("AuroraMusic/0.1").build().map_err(|e| e.to_string())?;
+    let mut out: Vec<serde_json::Value> = Vec::new();
+
+    // Spotify new-releases when OAuth connected
+    if crate::spotify::is_authenticated(&state) {
+        if let Ok(json) = crate::spotify::spotify_browse_new_releases(&state).await {
+            if let Some(items) = json.pointer("/albums/items").and_then(|a| a.as_array()) {
+                for a in items {
+                    let cover = a["images"].as_array().and_then(|i| i.first()).and_then(|i| i["url"].as_str()).unwrap_or_default().to_string();
+                    let artist = a["artists"].as_array().map(|x| x.iter().filter_map(|y| y["name"].as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+                    out.push(serde_json::json!({ "kind":"album","source":"spotify","id":a["id"].as_str().unwrap_or_default(),"title":a["name"].as_str().unwrap_or_default(),"artist":artist,"cover":cover,"albumType":a["album_type"].as_str().unwrap_or("album") }));
+                }
+            }
+        }
+    }
+
+    // Deezer always (no keys)
+    if let Ok(res) = client.get("https://api.deezer.com/editorial/0/releases").send().await {
+        if let Ok(j) = res.json::<serde_json::Value>().await {
+            if let Some(items) = j["data"].as_array() {
+                for a in items {
+                    let cover = a["cover_medium"].as_str().or_else(|| a["cover"].as_str()).unwrap_or_default().to_string();
+                    let id = a["id"].to_string();
+                    out.push(serde_json::json!({ "kind":"album","source":"deezer","id":id,"title":a["title"].as_str().unwrap_or_default(),"artist":a["artist"]["name"].as_str().unwrap_or_default(),"cover":cover,"albumType":a["record_type"].as_str().unwrap_or("album") }));
+                }
+            }
+        }
+    }
+    if let Ok(res) = client.get("https://api.deezer.com/chart/0/tracks").send().await {
+        if let Ok(j) = res.json::<serde_json::Value>().await {
+            if let Some(items) = j["data"].as_array() {
+                for t in items {
+                    let cover = t["album"]["cover_medium"].as_str().unwrap_or_default().to_string();
+                    let id = t["id"].to_string();
+                    out.push(serde_json::json!({ "kind":"track","source":"deezer","id":id,"title":t["title"].as_str().unwrap_or_default(),"artist":t["artist"]["name"].as_str().unwrap_or_default(),"cover":cover,"albumType":"single" }));
+                }
+            }
+        }
+    }
+
+    let k = kind.to_lowercase();
+    if k.contains("single") { out.retain(|x| x["kind"].as_str() == Some("track") || x["albumType"].as_str().map(|s| s == "single").unwrap_or(false)); }
+    else if k.contains("album") { out.retain(|x| x["kind"].as_str() == Some("album")); }
+    Ok(out)
+}

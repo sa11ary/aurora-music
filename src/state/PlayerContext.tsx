@@ -13,6 +13,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api, errorMessage, humanizeError } from "../lib/api";
 import { fallbackPalette } from "../lib/colors";
+import { useEqualizer } from "../lib/useEqualizer";
 import { useToast } from "./ToastContext";
 import type { RGB, Track } from "../types";
 
@@ -31,6 +32,10 @@ function fisherYates<T>(input: T[]): T[] {
 interface PlayerContextValue {
   track: Track | null;
   queue: Track[];
+  upNextQueue: Track[];
+  addNext: (track: Track) => void;
+  removeUpNext: (index: number) => void;
+  clearUpNext: () => void;
   index: number;
   isPlaying: boolean;
   loading: boolean;
@@ -50,6 +55,7 @@ interface PlayerContextValue {
   cycleRepeat: () => void;
   setQueueOpen: (open: boolean) => void;
   getAudio: () => HTMLAudioElement | null;
+  equalizer: ReturnType<typeof useEqualizer>;
   setPlaybackRate: (rate: number) => void;
   jumpTo: (index: number) => void;
 }
@@ -86,6 +92,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   toastRef.current = toast.push;
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const [audioEl, setAudioEl] = useState<HTMLAudioElement | null>(null);
   const resolvedRef = useRef(new Map<string, string>());
   const loadToken = useRef(0);
 
@@ -97,6 +104,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const [queue, setQueueState] = useState<Track[]>([]);
+  const [upNextQueue, setUpNextQueueState] = useState<Track[]>([]);
+  const upNextRef = useRef<Track[]>([]);
   const queueRef = useRef<Track[]>([]);
   // Original (pre-shuffle) order of the current source queue; used to restore
   // normal order when Shuffle is turned off, starting from the current track.
@@ -289,6 +298,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   // When Shuffle is on, `queue` IS the Fisher-Yates shuffled queue (no random-on-the-fly).
   const next = useCallback(() => {
     const currentQueue = queueRef.current;
+    const upNext = upNextRef.current;
+    if (upNext.length > 0) { const t = upNext[0]; upNextRef.current = upNext.slice(1); setUpNextQueueState(upNextRef.current); void loadAndPlay(t); return; }
     if (currentQueue.length === 0) return;
     let target = indexRef.current + 1;
     if (target >= currentQueue.length) target = 0;
@@ -428,6 +439,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const audio = new Audio();
     audio.preload = "auto";
+    audio.crossOrigin = "anonymous";
+    setAudioEl(audio);
     audio.volume = volumeRef.current;
     audioRef.current = audio;
 
@@ -587,10 +600,23 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const getAudio = useCallback(() => audioRef.current, []);
   const setPlaybackRate = useCallback((rate: number) => { if (audioRef.current) audioRef.current.playbackRate = rate; }, []);
 
+  const equalizer = useEqualizer(audioEl);
+
+  const addNext = useCallback((track: Track) => {
+    upNextRef.current = [...upNextRef.current, track]; setUpNextQueueState(upNextRef.current);
+  }, []);
+  const removeUpNext = useCallback((index: number) => { upNextRef.current = upNextRef.current.filter((_, i) => i !== index); setUpNextQueueState(upNextRef.current); }, []);
+  const clearUpNext = useCallback(() => { upNextRef.current = []; setUpNextQueueState([]); }, []);
+
+
   const value = useMemo<PlayerContextValue>(
     () => ({
       track,
       queue,
+      upNextQueue,
+      addNext,
+      removeUpNext,
+      clearUpNext,
       index,
       isPlaying,
       loading,
@@ -610,12 +636,17 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       cycleRepeat,
       setQueueOpen,
       getAudio,
+      equalizer,
       setPlaybackRate,
       jumpTo,
     }),
     [
       track,
       queue,
+      upNextQueue,
+      addNext,
+      removeUpNext,
+      clearUpNext,
       index,
       isPlaying,
       loading,

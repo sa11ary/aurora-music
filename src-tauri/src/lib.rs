@@ -133,6 +133,8 @@ pub fn run() {
             commands::set_supabase_config,
             commands::check_update,
             commands::install_update,
+            commands::get_lyrics,
+            commands::new_releases,
             commands::spotify_refresh_playlist,
             commands::spotify_library,
             commands::spotify_playlist,

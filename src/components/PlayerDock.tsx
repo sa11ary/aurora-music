@@ -17,6 +17,11 @@ import {
 import clsx from "clsx";
 import { usePlayer, usePlayerProgress } from "../state/PlayerContext";
 import { useJam } from "../state/JamContext";
+import { EqualizerPanel } from "./EqualizerPanel";
+import { LyricsPanel } from "./LyricsPanel";
+import { Mic2 } from "lucide-react";
+import { SlidersHorizontal } from "lucide-react";
+import { AnimatePresence } from "framer-motion";
 import { formatTime } from "../lib/format";
 import { rgba } from "../lib/colors";
 import { Cover } from "./Cover";
@@ -25,6 +30,8 @@ import { Equalizer } from "./Equalizer";
 export function PlayerDock() {
   const player = usePlayer();
   const jam = useJam();
+  const [eqOpen, setEqOpen] = useState(false);
+  const [lyricsOpen, setLyricsOpen] = useState(false);
   const { progress, duration } = usePlayerProgress();
   const [hovering, setHovering] = useState(false);
 
@@ -151,7 +158,13 @@ export function PlayerDock() {
           </div>
 
           <div className="flex w-[160px] items-center justify-end gap-1.5 xl:w-[250px]">
-            <DockButton
+            <DockButton label="Текст" onClick={() => setLyricsOpen((v) => !v)} active={lyricsOpen}>
+                <Mic2 className="h-[15px] w-[15px]" />
+              </DockButton>
+              <DockButton label="Эквалайзер" onClick={() => setEqOpen(true)} active={player.equalizer.settings.enabled}>
+                <SlidersHorizontal className="h-[15px] w-[15px]" />
+              </DockButton>
+              <DockButton
               label="Очередь"
               active={player.isQueueOpen}
               onClick={() => player.setQueueOpen(!player.isQueueOpen)}
@@ -179,6 +192,8 @@ export function PlayerDock() {
           />
         )}
       </motion.div>
+      <AnimatePresence>{eqOpen && <EqualizerPanel onClose={() => setEqOpen(false)} />}</AnimatePresence>
+      <AnimatePresence>{lyricsOpen && <LyricsPanel onClose={() => setLyricsOpen(false)} />}</AnimatePresence>
     </div>
   );
 }

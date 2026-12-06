@@ -14,21 +14,21 @@ export function AmbientBackground({ palette }: { palette: RGB[] }) {
         animate={{
           background: `radial-gradient(55% 55% at 18% 4%, ${rgba(primary, 0.5)} 0%, transparent 72%)`,
         }}
-        transition={{ duration: 1.4, ease: "easeInOut" }}
+        transition={{ duration: 1.2, ease: "easeInOut" }}
         className="absolute inset-0"
       />
       <motion.div
         animate={{
           background: `radial-gradient(48% 48% at 84% 12%, ${rgba(secondary, 0.34)} 0%, transparent 74%)`,
         }}
-        transition={{ duration: 1.4, ease: "easeInOut" }}
+        transition={{ duration: 1.2, ease: "easeInOut" }}
         className="absolute inset-0"
       />
       <motion.div
         animate={{
           background: `radial-gradient(60% 50% at 55% 108%, ${rgba(tertiary, 0.26)} 0%, transparent 72%)`,
         }}
-        transition={{ duration: 1.4, ease: "easeInOut" }}
+        transition={{ duration: 1.2, ease: "easeInOut" }}
         className="absolute inset-0"
       />
 

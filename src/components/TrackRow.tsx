@@ -1,6 +1,7 @@
 import clsx from "clsx";
 import { motion } from "framer-motion";
-import { Pause, Play, Trash2 } from "lucide-react";
+import { ListStart, Pause, Play, Trash2 } from "lucide-react";
+import { usePlayer } from "../state/PlayerContext";
 import { AddToPlaylist } from "./AddToPlaylist";
 import { Cover } from "./Cover";
 import { Equalizer } from "./Equalizer";
@@ -28,6 +29,7 @@ export function TrackRow({
   removable = false,
   onRemove,
 }: TrackRowProps) {
+  const player = usePlayer();
   return (
     <div
       role="button"
@@ -109,6 +111,7 @@ export function TrackRow({
 
       <div className="flex items-center gap-1.5">
         <AddToPlaylist track={track} />
+        <motion.button type="button" aria-label="Играть следующим" whileHover={{ scale: 1.12 }} whileTap={{ scale: 0.9 }} onClick={(event) => { event.stopPropagation(); player.addNext(track); }} className="flex h-7 w-7 items-center justify-center rounded-full border border-white/10 bg-white/[0.06] text-white/70 opacity-0 transition-opacity group-hover:opacity-100 hover:bg-white/[0.12] hover:text-white"><ListStart className="h-3.5 w-3.5" /></motion.button>
         {removable && (
           <motion.button
             type="button"

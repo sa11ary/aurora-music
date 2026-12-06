@@ -165,12 +165,13 @@ export function JamProvider({ children }: { children: ReactNode }) {
     window.setTimeout(() => { applyingRemoteRef.current = false; }, PREPARE_LEAD_MS + 500);
   }, [scheduleStart]);
 
-  const applySyncState = useCallback((payload: { track?: Track | null; position?: number; isPlaying?: boolean; queue?: Track[]; index?: number; sentAt?: number; controlMode?: ControlMode }) => {
+  const applySyncState = useCallback((payload: { track?: Track | null; position?: number; isPlaying?: boolean; queue?: Track[]; index?: number; sentAt?: number; controlMode?: ControlMode; upNextQueue?: Track[] }) => {
     if (!payload) return; applyingRemoteRef.current = true; setConnStatus("SYNCED"); if ((payload as { controlMode?: string }).controlMode === "all" || (payload as { controlMode?: string }).controlMode === "host") { setControlModeState((payload as { controlMode: ControlMode }).controlMode); controlModeRef.current = (payload as { controlMode: ControlMode }).controlMode; }
     const p = playerRef.current;
     const q = payload.queue && payload.queue.length > 0 ? payload.queue : (payload.track ? [payload.track] : []);
     const idx = typeof payload.index === "number" ? payload.index : 0;
     if (q.length > 0) { p.playFrom(q, Math.min(idx, q.length - 1)); }
+    if (payload.upNextQueue) { p.clearUpNext(); payload.upNextQueue.forEach((t) => p.addNext(t)); }
     window.setTimeout(() => {
       const a = p.getAudio(); if (!a) { applyingRemoteRef.current = false; return; }
       const netLag = payload.sentAt ? Math.max(0,(Date.now()+clockOffsetRef.current-payload.sentAt)/1000) : 0; a.currentTime = Math.max(0, (payload.position ?? 0) + (payload.isPlaying ? netLag : 0));
@@ -236,12 +237,12 @@ export function JamProvider({ children }: { children: ReactNode }) {
       if (!isHostRef.current) return;
       const p = playerRef.current; const a = p.getAudio();
       const joiners = (newPresences ?? []) as Array<{ sessionId?: string }>;
-      const payload = { track: p.track, position: a?.currentTime ?? 0, isPlaying: p.isPlaying, queue: p.queue, index: p.index, senderId: SESSION_ID, controlMode: controlModeRef.current, to: null as string | null };
+      const payload = { track: p.track, position: a?.currentTime ?? 0, isPlaying: p.isPlaying, queue: p.queue, index: p.index, upNextQueue: p.upNextQueue, senderId: SESSION_ID, controlMode: controlModeRef.current, to: null as string | null };
       if (joiners.length === 0) { void ch.send({ type: "broadcast", event: "SYNC_STATE", payload }); return; }
       for (const j of joiners) { if (j.sessionId && j.sessionId === SESSION_ID) continue; void ch.send({ type: "broadcast", event: "SYNC_STATE", payload: { ...payload, to: j.sessionId ?? null } }); }
     });
 
-    ch.on("broadcast", { event: "REQUEST_STATE" }, ({ payload }) => { if (payload?.senderId === SESSION_ID) return; if (!isHostRef.current) return; const p = playerRef.current; const a = p.getAudio(); void ch.send({ type: "broadcast", event: "SYNC_STATE", payload: { track: p.track, position: a?.currentTime ?? 0, isPlaying: p.isPlaying, queue: p.queue, index: p.index, senderId: SESSION_ID, to: payload?.senderId ?? null, sentAt: Date.now(), controlMode: controlModeRef.current } }); });
+    ch.on("broadcast", { event: "REQUEST_STATE" }, ({ payload }) => { if (payload?.senderId === SESSION_ID) return; if (!isHostRef.current) return; const p = playerRef.current; const a = p.getAudio(); void ch.send({ type: "broadcast", event: "SYNC_STATE", payload: { track: p.track, position: a?.currentTime ?? 0, isPlaying: p.isPlaying, queue: p.queue, index: p.index, upNextQueue: p.upNextQueue, senderId: SESSION_ID, to: payload?.senderId ?? null, sentAt: Date.now(), controlMode: controlModeRef.current } }); });
     ch.on("presence", { event: "sync" }, () => {
       const state = ch.presenceState() as Record<string, Array<{ name?: string }>>;
       const list: JamMember[] = []; for (const [key, arr] of Object.entries(state)) { const name = arr[0]?.name ?? key; list.push({ userId: key, name }); }
@@ -304,8 +305,8 @@ export function JamProvider({ children }: { children: ReactNode }) {
     send("QUEUE_SYNC", { queue: playerRef.current.queue, index: playerRef.current.index, senderId: SESSION_ID }); suppressHeartbeatUntilRef.current = Date.now() + 2500; suppressHeartbeatUntilRef.current = Date.now() + 2500;
     void opts;
   }, [canControl, send]);
-  const notifyQueueAdd = useCallback((track: Track) => { if (!activeRef.current || !canControl() || applyingRemoteRef.current) return; send("QUEUE_ADD", { track }); }, [canControl, send]);
-  const notifyQueueSync = useCallback((queue: Track[], index: number) => { if (!activeRef.current || !canControl() || applyingRemoteRef.current) return; send("QUEUE_SYNC", { queue, index, senderId: SESSION_ID }); }, [canControl, send]);
+  const notifyQueueAdd = useCallback((track: Track) => { if (!activeRef.current || !canControl() || applyingRemoteRef.current) return; send("QUEUE_ADD", { track, name: identityRef.current.name, avatarUrl: null, sessionId: SESSION_ID }); }, [canControl, send]);
+  const notifyQueueSync = useCallback((queue: Track[], index: number) => { if (!activeRef.current || !canControl() || applyingRemoteRef.current) return; send("QUEUE_SYNC", { queue, index, upNextQueue: playerRef.current.upNextQueue, senderId: SESSION_ID, name: identityRef.current.name, avatarUrl: null, sessionId: SESSION_ID }); }, [canControl, send]);
 
   useEffect(() => () => { window.clearInterval(heartbeatTimer.current); }, []);
 

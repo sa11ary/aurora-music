@@ -193,3 +193,9 @@ pub async fn snapshot_id(state:&AppState,playlist_id:&str)->Result<String,String
 }
 
 fn safe(id:&str)->String{id.chars().map(|c|if c.is_alphanumeric()||c=='-'||c=='_'{c}else{'_'}).collect()}
+
+/// GET /v1/browse/new-releases?limit=30 (OAuth).
+pub async fn spotify_browse_new_releases(state: &AppState) -> Result<Value, String> {
+    let token = access_token(state).await.ok();
+    spotify_get_auth(state, &format!("{SPOTIFY_API}/browse/new-releases?limit=30"), token.as_deref()).await
+}

@@ -47,6 +47,7 @@ export const api = {
   getSupabaseConfig: () => invoke<{ supabaseUrl: string | null; supabaseAnonKey: string | null }>("get_supabase_config"),
   setSupabaseConfig: (supabaseUrl: string | null, supabaseAnonKey: string | null) => invoke<void>("set_supabase_config", { supabaseUrl, supabaseAnonKey }),
   checkUpdate: () => invoke<UpdateInfo>("check_update"),
+  getLyrics: (artist: string, title: string) => invoke<{ syncedLyrics?: string | null; plainLyrics?: string | null }>("get_lyrics", { artist, title }),
   installUpdate: (downloadUrl: string) => invoke<void>("install_update", { downloadUrl }),
   openUrl: (url: string) => invoke<void>("open_external", { url }),
 };

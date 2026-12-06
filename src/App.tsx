@@ -15,6 +15,7 @@ import { Home } from "./components/Home";
 import { SearchView } from "./components/SearchView";
 import { LikedView } from "./components/LikedView";
 import { PlaylistView } from "./components/PlaylistView";
+import { NewReleasesView } from "./components/NewReleasesView";
 import { PlayerDock } from "./components/PlayerDock";
 import { QueuePanel } from "./components/QueuePanel";
 import { SetupModal } from "./components/SetupModal";
@@ -111,6 +112,7 @@ function Shell() {
                 {view.type === "search" && <SearchView />}
                 {view.type === "liked" && <LikedView />}
                 {view.type === "playlist" && <PlaylistView playlistId={view.id} />}
+                {view.type === "releases" && <NewReleasesView />}
               </motion.div>
             </AnimatePresence>
           </div>

@@ -50,6 +50,23 @@ export function QueuePanel() {
             </div>
 
             <div className="scroll-area flex-1 overflow-y-auto px-2.5 py-2">
+
+              {player.upNextQueue.length > 0 && (
+                <div className="mb-2">
+                  <div className="mb-1 flex items-center justify-between px-1.5">
+                    <span className="text-[10px] font-semibold uppercase tracking-[0.14em] text-white/40">Далее в очереди</span>
+                    <button type="button" onClick={() => player.clearUpNext()} className="text-[10px] text-white/40 hover:text-white/80">Очистить</button>
+                  </div>
+                  {player.upNextQueue.map((t, i) => (
+                    <div key={`upnext-${t.id}-${i}`} className="flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 hover:bg-white/[0.05]">
+                      <span className="truncate text-[12px] text-white/80">{t.title} · {t.artist}</span>
+                      <button type="button" aria-label="Удалить" onClick={() => player.removeUpNext(i)} className="text-white/40 hover:text-white/80">✕</button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="px-1.5 pb-1 text-[10px] font-semibold uppercase tracking-[0.14em] text-white/40">Дальше из плейлиста</div>
               {player.queue.length === 0 && (
                 <div className="px-4 py-10 text-center">
                   <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-white/[0.04] text-white/30">

@@ -1,4 +1,5 @@
 import { motion } from "framer-motion";
+import { Disc3 } from "lucide-react";
 import { useState } from "react";
 import {
   Heart,
@@ -31,6 +32,7 @@ const NAV = [
   { id: "home", label: "Главная", icon: Home },
   { id: "search", label: "Поиск", icon: Search },
   { id: "liked", label: "Мне нравится", icon: Heart },
+    { id: "releases", label: "Новые релизы", icon: Disc3 },
 ] as const;
 
 export function Sidebar({
