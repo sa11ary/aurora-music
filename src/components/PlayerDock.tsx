@@ -97,7 +97,7 @@ export function PlayerDock() {
               >
                 <Shuffle className="h-[15px] w-[15px]" />
               </DockButton>
-              <DockButton label="Предыдущий" onClick={() => { player.previous(); }} disabled={!hasTrack}>
+              <DockButton label="Предыдущий" onClick={() => { player.previous(); }} disabled={!hasTrack || !jam.canControl()}>
                 <SkipBack className="h-[17px] w-[17px] fill-current" />
               </DockButton>
 
@@ -107,7 +107,7 @@ export function PlayerDock() {
                 whileHover={{ scale: 1.06 }}
                 whileTap={{ scale: 0.93 }}
                 onClick={() => { player.toggle(); if (player.isPlaying) jam.notifyPause(); else jam.notifyPlay(); }}
-                disabled={!hasTrack || player.loading}
+                disabled={!hasTrack || player.loading || !jam.canControl()}
                 className="mx-1 flex h-10 w-10 items-center justify-center rounded-full bg-white text-black shadow-[0_8px_22px_-8px_rgba(255,255,255,0.65)] transition-opacity disabled:opacity-40"
               >
                 {player.loading ? (
@@ -119,7 +119,7 @@ export function PlayerDock() {
                 )}
               </motion.button>
 
-              <DockButton label="Следующий" onClick={() => { player.next(); }} disabled={!hasTrack}>
+              <DockButton label="Следующий" onClick={() => { player.next(); }} disabled={!hasTrack || !jam.canControl()}>
                 <SkipForward className="h-[17px] w-[17px] fill-current" />
               </DockButton>
               <DockButton
@@ -141,7 +141,7 @@ export function PlayerDock() {
               </span>
               <SeekBar
                 value={percent}
-                disabled={!hasTrack}
+                disabled={!hasTrack || !jam.canControl()}
                 onSeek={(ratio) => { const s = ratio * (total || 0); player.seek(s); jam.notifySeek(s); }}
               />
               <span className="w-9 text-[10px] tabular-nums text-white/35">
