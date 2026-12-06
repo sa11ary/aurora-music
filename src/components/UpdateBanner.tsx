@@ -17,7 +17,7 @@ export function UpdateBanner() {
     try {
       const result = await api.checkUpdate();
       if (result.hasUpdate) { setInfo(result); setVisible(true); }
-      else if (!silent) toast.push("У вас последняя версия Aurora Music", "info");
+      else if (!silent) toast.push("У вас установлена последняя версия", "info");
     } catch (e) { if (!silent) toast.push(typeof e === "string" ? e : "Не удалось проверить обновления", "error"); }
   };
 

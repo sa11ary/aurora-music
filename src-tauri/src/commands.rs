@@ -341,10 +341,9 @@ pub async fn get_palette(state: State<'_, AppState>, url: String) -> Result<Vec<
 // ---- Spotify (public links, no keys/OAuth) ----
 #[tauri::command]
 pub fn spotify_status(state: State<'_, AppState>) -> serde_json::Value {
-    let sp_dc_set = crate::spotify::has_sp_dc(&state);
     let auth = crate::spotify::read_spotify_auth(&state);
     let authenticated = crate::spotify::is_authenticated(&state);
-    serde_json::json!({ "authenticated": authenticated, "hasCredentials": auth.client_id.is_some() && auth.client_secret.is_some(), "public": true, "spDcSet": sp_dc_set, "clientId": auth.client_id, "redirectUri": crate::spotify::SPOTIFY_REDIRECT, "scopes": crate::spotify::SCOPES })
+    serde_json::json!({ "authenticated": authenticated, "hasCredentials": auth.client_id.is_some() && auth.client_secret.is_some(), "clientId": auth.client_id, "redirectUri": crate::spotify::SPOTIFY_REDIRECT, "scopes": crate::spotify::SCOPES, "accountName": crate::spotify::profile_name(&state) })
 }
 
 #[tauri::command]
@@ -353,11 +352,7 @@ pub async fn spotify_library(state: State<'_, AppState>) -> Result<Vec<Playlist>
 #[tauri::command]
 pub async fn spotify_playlist(app: AppHandle, state: State<'_, AppState>, playlist_id: String) -> Result<Vec<Track>, String> { crate::spotify::playlist_tracks(&state, &playlist_id, Some(&app)).await }
 
-#[tauri::command]
-pub fn spotify_add_playlist(state: State<'_, AppState>, url: String) -> Result<Playlist, String> { crate::spotify::add_user_playlist(&state, &url) }
 
-#[tauri::command]
-pub fn spotify_remove_playlist(state: State<'_, AppState>, id: String) -> Result<Vec<Playlist>, String> { crate::spotify::remove_user_playlist(&state, &id) }
 
 // ---- Spotify -> YouTube sync (Task 4) ----
 #[tauri::command]
@@ -411,8 +406,6 @@ pub async fn remove_from_playlist(state: State<'_, AppState>, playlist_id: Strin
 pub async fn find_youtube_video_id(state: State<'_, AppState>, query: String) -> Result<String, String> {
     youtube::find_youtube_video_id(&state, &query).await
 }
-#[tauri::command]
-pub fn spotify_set_sp_dc(state: State<'_, AppState>, sp_dc: String) -> Result<(), String> { crate::spotify::set_sp_dc(&state, &sp_dc) }
 
 #[tauri::command]
 pub fn spotify_refresh_playlist(state: State<'_, AppState>, id: String) { crate::spotify::refresh_playlist_cache(&state, &id); }
