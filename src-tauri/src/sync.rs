@@ -63,7 +63,8 @@ async fn add_to_youtube_playlist(state: &AppState, playlist_id: &str, video_id: 
     let status = res.status();
     let json: Value = res.json().await.unwrap_or(Value::Null);
     if !status.is_success() {
-        return Err(format!("playlistItems.insert {}: {}", status.as_u16(), json["error"]["message"].as_str().unwrap_or("ошибка")));
+        if status.as_u16() == 403 || json["error"]["errors"][0]["reason"].as_str().unwrap_or("").contains("quotaExceeded") { return Err(crate::youtube::QUOTA_MESSAGE.to_string()); }
+        return Err(format!("playlistItems.insert {}: {}", status.as_u16(), crate::youtube::strip_html(json["error"]["message"].as_str().unwrap_or("ошибка"))));
     }
     Ok(())
 }
@@ -106,15 +107,15 @@ pub async fn sync_link(app: &AppHandle, link_id: &str, force: bool) -> Result<us
 
         // 4) Find YouTube audio `"{artist} - {title}"`.
         let query = format!("{artist} - {title}");
-        let found = youtube::search(state, &query).await.unwrap_or_default();
-        let Some(yt) = found.into_iter().find(|t| !t.id.is_empty()) else { continue; };
-        if yt.id.starts_with("spotify::") { continue; }
+        // NO YouTube search.list (0 quota): local yt-dlp ytsearch1 + cached mapping.
+        let Ok(yt_id) = crate::ytdlp::find_youtube_video_id(state, &format!("{artist}::{title}"), &query).await else { continue; };
+        if yt_id.is_empty() || yt_id.starts_with("spotify::") { continue; }
 
         // 5) Duplicate check against target playlist + bookkeeping.
-        if !existing.contains(&yt.id) {
-            match add_to_youtube_playlist(state, &link.youtube_playlist_id, &yt.id).await {
+        if !existing.contains(&yt_id) {
+            match add_to_youtube_playlist(state, &link.youtube_playlist_id, &yt_id).await {
                 Ok(()) => { added += 1; }
-                Err(e) => { eprintln!("[sync] add failed {k}: {e}"); continue; }
+                Err(e) => { eprintln!("[sync] add failed {k}: {e}"); if is_quota_error(&e) { break; } continue; }
             }
         }
         synced_list.push(k);
@@ -167,3 +168,5 @@ pub fn start_worker(app: AppHandle) {
         }
     });
 }
+
+fn is_quota_error(e: &str) -> bool { e.contains("quotaExceeded") || e.contains("403") || e.to_lowercase().contains("quota") }

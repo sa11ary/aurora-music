@@ -14,13 +14,26 @@ use crate::{
 
 const API: &str = "https://www.googleapis.com/youtube/v3";
 
+pub fn strip_html(raw: &str) -> String {
+    let mut out = String::new();
+    let mut in_tag = false;
+    for c in raw.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ => { if !in_tag { out.push(c); } }
+        }
+    }
+    out.replace("&nbsp;", " ").replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").trim().to_string()
+}
+
+pub const QUOTA_MESSAGE: &str = "Дневной лимит YouTube API исчерпан. Добавление треков заработает после сброса квоты в 10:00 или при замене ключей Google Cloud";
+
 fn api_error(json: &Value) -> String {
-    let message = json["error"]["message"]
-        .as_str()
-        .unwrap_or("неизвестная ошибка YouTube API");
+    let message = strip_html(json["error"]["message"].as_str().unwrap_or("ошибка YouTube API"));
     let reason = json["error"]["errors"][0]["reason"].as_str().unwrap_or("");
     match reason {
-        "quotaExceeded" => "YouTube API: превышена дневная квота.".to_string(),
+        "quotaExceeded" => QUOTA_MESSAGE.to_string(),
         "authError" | "unauthorized" => format!("YouTube API: {message}"),
         _ => format!("YouTube API: {message}"),
     }
@@ -647,7 +660,7 @@ pub async fn create_playlist(
     let http_status = res.status();
     let json: Value = res.json().await.map_err(|e| e.to_string())?;
     if !http_status.is_success() {
-        return Err(format!("playlists.insert {}: {}", http_status.as_u16(), json["error"]["message"].as_str().unwrap_or("ошибка")));
+        return Err(format!("playlists.insert {}: {}", http_status.as_u16(), strip_html(json["error"]["message"].as_str().unwrap_or("ошибка"))));
     }
     let id = json["id"].as_str().unwrap_or_default().to_string();
     let cover = best_thumb(&json["snippet"]["thumbnails"]);
@@ -673,7 +686,7 @@ pub async fn add_to_playlist(state: &AppState, playlist_id: &str, video_id: &str
         let mut parts = rest.splitn(2, "::");
         let artist = parts.next().unwrap_or_default();
         let title = parts.next().unwrap_or_default();
-        find_youtube_video_id(state, &format!("{artist} - {title}")).await?
+        crate::ytdlp::find_youtube_video_id(state, &format!("{artist}::{title}"), &format!("{artist} - {title}")).await?
     } else {
         video_id.to_string()
     };
@@ -692,7 +705,7 @@ pub async fn add_to_playlist(state: &AppState, playlist_id: &str, video_id: &str
     let http_status = res.status();
     let json: Value = res.json().await.map_err(|e| e.to_string())?;
     if !http_status.is_success() {
-        return Err(format!("playlistItems.insert {}: {}", http_status.as_u16(), json["error"]["message"].as_str().unwrap_or("ошибка")));
+        return Err(format!("playlistItems.insert {}: {}", http_status.as_u16(), strip_html(json["error"]["message"].as_str().unwrap_or("ошибка"))));
     }
     let item_id = json["id"].as_str().map(|s| s.to_string());
 
@@ -728,7 +741,7 @@ pub async fn remove_from_playlist(state: &AppState, playlist_id: &str, playlist_
     let http_status = res.status();
     if !http_status.is_success() {
         let json: Value = res.json().await.unwrap_or(Value::Null);
-        return Err(format!("playlistItems.delete {}: {}", http_status.as_u16(), json["error"]["message"].as_str().unwrap_or("ошибка")));
+        return Err(format!("playlistItems.delete {}: {}", http_status.as_u16(), strip_html(json["error"]["message"].as_str().unwrap_or("ошибка"))));
     }
     // update cache: remove
     if let Some(cached) = state.get_cached_playlist(playlist_id) {
@@ -740,6 +753,6 @@ pub async fn remove_from_playlist(state: &AppState, playlist_id: &str, playlist_
 }
 
 pub async fn find_youtube_video_id(state: &AppState, query: &str) -> Result<String, String> {
-    let results = search(state, query).await?;
-    results.into_iter().find(|t| !t.id.is_empty() && !t.id.starts_with("spotify::")).map(|t| t.id).ok_or_else(|| format!("Не найдено на YouTube: {query}"))
+    // NO YouTube search.list: resolve videoId via local yt-dlp (0 quota).
+    crate::ytdlp::find_youtube_video_id(state, query, query).await
 }

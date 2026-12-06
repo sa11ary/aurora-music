@@ -234,3 +234,23 @@ pub async fn ensure_binary(state: &crate::state::AppState, app: Option<&tauri::A
 }
 
 fn emit_status(app: Option<&tauri::AppHandle>, msg: &str) { if let Some(a)=app { let _=tauri::Emitter::emit(a, "ytdlp-status", msg); } }
+
+/// Find a YouTube videoId WITHOUT YouTube Data API (0 quota): local `yt-dlp ytsearch1`.
+/// Caches `spotify_track_id -> youtube_video_id` in %APPDATA%\com.aurora.music\spotify_to_youtube.json.
+pub async fn find_youtube_video_id(state: &crate::state::AppState, cache_key: &str, query: &str) -> Result<String, String> {
+    let cache_path = state.audio_dir.parent().map(|p| p.join("spotify_to_youtube.json")).unwrap_or_else(|| state.audio_dir.join("spotify_to_youtube.json"));
+    let mut cache: std::collections::HashMap<String, String> = std::fs::read_to_string(&cache_path).ok().and_then(|r| serde_json::from_str(&r).ok()).unwrap_or_default();
+    if let Some(hit) = cache.get(cache_key) { if !hit.is_empty() { return Ok(hit.clone()); } }
+
+    let binary = ensure_binary(state, None).await.ok_or("YTDLP_MISSING")?;
+    let search = format!("ytsearch1:{query}");
+    let output = tokio::process::Command::new(&binary)
+        .arg(&search).arg("--get-id").arg("--no-playlist").arg("--skip-download").arg("--no-warnings")
+        .output().await.map_err(|e| e.to_string())?;
+    let id = String::from_utf8_lossy(&output.stdout).trim().lines().next().unwrap_or("").trim().to_string();
+    if id.is_empty() { return Err(format!("Не найдено на YouTube: {query}")); }
+
+    cache.insert(cache_key.to_string(), id.clone());
+    if let Ok(json) = serde_json::to_string(&cache) { let _ = std::fs::write(&cache_path, json); }
+    Ok(id)
+}

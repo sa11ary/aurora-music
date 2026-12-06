@@ -126,12 +126,10 @@ pub async fn resolve_track(
 
 async fn resolve_spotify(state: &AppState, artist: &str, title: &str) -> Result<String, String> {
     let query = format!("{artist} - {title}");
-    let found = youtube::search(state, &query).await.unwrap_or_default();
-    let chosen = found
-        .into_iter()
-        .find(|t| !t.id.is_empty() && !t.id.starts_with("spotify::"))
-        .ok_or_else(|| format!("Не удалось найти на YouTube: {query}"))?;
-    ytdlp::resolve(state, &chosen.id).await
+    let cache_key = format!("{artist}::{title}");
+    // NO YouTube search.list (0 quota): resolve videoId via local yt-dlp + cache
+    let video_id = ytdlp::find_youtube_video_id(state, &cache_key, &query).await?;
+    ytdlp::resolve(state, &video_id).await
 }
 
 #[tauri::command]
