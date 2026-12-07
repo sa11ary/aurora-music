@@ -156,8 +156,11 @@ fn netscape_cookie_file(cookies: &[tauri::webview::Cookie<'static>]) -> Option<S
 /// write `%APPDATA%\com.aurora.music\cookies.txt`, close the window automatically.
 #[tauri::command]
 pub async fn youtube_login(app: AppHandle, state: State<'_, AppState>) -> Result<AuthStatus, String> {
-    if let Some(old) = app.get_webview_window(YOUTUBE_LOGIN_LABEL) {
-        let _ = old.close();
+    // Never `close()` + recreate: WebView2 rejects a second controller on the shared
+    // profile while the first is still being torn down (`HRESULT(0x8007139F)`).
+    if let Some(win) = app.get_webview_window(YOUTUBE_LOGIN_LABEL) {
+        let _ = win.set_focus();
+        return Ok(state.status());
     }
     let url = Url::parse(YOUTUBE_LOGIN_URL).map_err(|e| e.to_string())?;
     tauri::WebviewWindowBuilder::new(&app, YOUTUBE_LOGIN_LABEL, tauri::WebviewUrl::External(url))
@@ -166,7 +169,7 @@ pub async fn youtube_login(app: AppHandle, state: State<'_, AppState>) -> Result
         .min_inner_size(420.0, 560.0)
         .resizable(true)
         .center()
-        .build()
+        .build() // shared WebView2 profile of the main `AppHandle`; no separate `.data_directory(...)`
         .map_err(|e| format!("Не удалось открыть окно входа: {e}"))?;
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);

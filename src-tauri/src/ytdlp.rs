@@ -259,14 +259,13 @@ pub const TARGET_CACHE_BYTES: u64 = 1_200 * 1024 * 1024; // shrink to 1.2 GB
 
 /// Apply the fast `yt-dlp` flags used for `-g` stream resolution + background download.
 ///
-/// `youtube:player_client=tv,web` uses the TV/web clients that are far less likely to
-/// hit `Sign in to confirm you're not a bot`, while keeping the short socket timeout.
+/// Standard `yt-dlp` clients + `bestaudio/best`; `--cookies` (see [`apply_cookies`])
+/// is added ONLY when a non-empty `cookies.txt` exists, for 18+ / bot-check tracks.
 pub fn apply_fast_flags(cmd: &mut Command) {
     cmd.arg("--force-ipv4")
         .arg("--no-playlist")
         .arg("--no-warnings")
         .arg("--no-check-certificates")
-        .arg("--extractor-args").arg("youtube:player_client=tv,web")
         .arg("--socket-timeout").arg("5")
         .arg("-f").arg(FAST_FORMAT);
 }

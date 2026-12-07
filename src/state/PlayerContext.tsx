@@ -22,6 +22,30 @@ export type ShuffleMode = "off" | "normal" | "smart";
 
 function isHttpUrl(s: string): boolean { return /^https?:\/\//i.test(s); }
 
+/** `play()` aborted because `pause()` / a new `load()` interrupted it — harmless, never a red toast. */
+function isAbortError(error: unknown): boolean {
+  if (!error) return false;
+  const name = (error as { name?: unknown }).name;
+  const message = typeof error === "string" ? error : (error as { message?: unknown }).message;
+  const msg = typeof message === "string" ? message : String(message ?? "");
+  if (name === "AbortError") return true;
+  const lower = msg.toLowerCase();
+  return (
+    lower.includes("interrupted by a call to pause") ||
+    lower.includes("interrupted by a new load request") ||
+    lower.includes("the play() request was interrupted") ||
+    lower.includes("interrupted because the page was paused") ||
+    lower.includes("aborterror") ||
+    lower.includes("play() request was interrupted")
+  );
+}
+
+/** `audio.play()` that swallows benign AbortError / pause-vs-load races; rethrows real failures. */
+async function safePlay(audio: HTMLAudioElement): Promise<void> {
+  try { await audio.play(); }
+  catch (error) { if (isAbortError(error)) return; throw error; }
+}
+
 /** Local file -> Tauri asset protocol; direct stream URLs pass through untouched. */
 function toAudioSrc(path: string): string { return isHttpUrl(path) ? path : convertFileSrc(path); }
 
@@ -321,7 +345,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
 
       inactiveEl.pause(); inactiveEl.src = src; inactiveEl.currentTime = 0;
       inactiveEl.volume = volumeRef.current; inactiveEl.crossOrigin = "anonymous";
-      await inactiveEl.play();
+      await safePlay(inactiveEl);
       if (token !== loadToken.current) { inactiveEl.pause(); return; }
 
       const t0 = ctx.currentTime;
@@ -347,8 +371,13 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         resetGains(activeChannelRef.current);
         isCrossfadingRef.current = false;
       }, fade * 1000);
-    } catch {
+    } catch (error) {
       if (token !== loadToken.current) return;
+      if (isAbortError(error)) {
+        // `play()` / `pause()` / `load()` race — harmless; don't roll back, don't toast.
+        setLoading(false);
+        return;
+      }
       // Roll back to the channel that was already playing.
       audioRef.current = activeEl;
       activeChannelRef.current = wasA ? "A" : "B";
@@ -378,12 +407,12 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       isCrossfadingRef.current = false;
       const wasA = audio === audioARef.current;
       activeChannelRef.current = wasA ? "A" : "B";
+      // Reset ONLY the inactive channel; never pause / touch `audio`, which is about to get `src`.
       stopChannel(wasA ? audioBRef.current : audioARef.current);
       resetGains(activeChannelRef.current);
-      audio.pause();
-      audio.currentTime = 0;
+      audio.currentTime = 0; // may still hold old `src`; harmless if empty
       setLoading(true);
-      setPlaying(false);
+      setPlaying(true); // mark playing first; `isPlaying` sync must not `pause()` the new active channel
       setTrack(nextTrack);
       setProgress(0);
       setDuration(nextTrack.duration || 0);
@@ -421,7 +450,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         audio.src = toAudioSrc(path);
         audio.volume = volumeRef.current;
         audio.currentTime = 0;
-        const playPromise = audio.play();
+        const playPromise = safePlay(audio); // swallow `AbortError` / `pause()` vs `play()` races
         if (waveModeRef.current) { await withTimeout(playPromise, 5000); } else { await playPromise; } // wave mode: max 5s
         if (token !== loadToken.current) {
           audio.pause();
@@ -436,6 +465,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         schedulePrefetch(token);
       } catch (error) {
         if (token !== loadToken.current) return;
+        if (isAbortError(error)) { setLoading(false); return; } // `play()` interrupted by pause/load — harmless
         setLoading(false); setPlaying(false);
 
         if (waveModeRef.current) {
@@ -584,7 +614,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     if (!audio || !trackRef.current) return;
     if (loadingRef.current) return;
     if (audio.paused) {
-      audio.play().catch((error) => {
+      safePlay(audio).catch((error) => {
+        if (isAbortError(error)) return; // `pause()` / new load raced `play()` — harmless
         setLoading(false);
         toastRef.current(humanizeError(errorMessage(error)), "error");
       });
@@ -700,7 +731,10 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       const audio = audioRef.current;
       if (audio) {
         audio.currentTime = 0;
-        void audio.play();
+        void safePlay(audio).catch((error) => {
+          if (isAbortError(error)) return; // `pause()` / `load()` raced `play()` — harmless
+          toastRef.current(humanizeError(errorMessage(error)), "error");
+        });
       }
       return;
     }
@@ -757,6 +791,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     const onEnded = (event?: Event) => { if (event?.target && event.target !== audioRef.current) return; if (isCrossfadingRef.current) return; endedRef.current(); };
     const onError = (event?: Event) => {
       const failed = (event?.target as HTMLAudioElement | null) ?? audio; if (!failed.src) return; if (event?.target && event.target !== audioRef.current) return;
+      const mediaErr = failed.error;
+      // `MEDIA_ERR_ABORTED` / `AbortError`: `pause()` / new `load()` interrupted `play()` — harmless.
+      if (mediaErr?.code === 1 || isAbortError(mediaErr) || isAbortError(mediaErr?.message)) return;
       setLoading(false); setPlaying(false);
       if (waveModeRef.current) return;
       const t = trackRef.current;
