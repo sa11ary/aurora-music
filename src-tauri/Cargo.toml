@@ -1,6 +1,6 @@
 [package]
 name = "aurora-music"
-version = "0.1.16"
+version = "0.1.17"
 description = "Aurora Music — a native YouTube Music desktop player"
 authors = ["Aurora Music"]
 edition = "2021"
@@ -30,6 +30,9 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 rand = "0.8"
 base64 = "0.22"
 sha2 = "0.10"
+
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.39"
 
 [profile.release]
 codegen-units = 1

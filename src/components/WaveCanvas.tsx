@@ -9,20 +9,27 @@ export function WaveCanvas({ analyser, color, color2, active, burst = 0 }: { ana
   const color2Ref = useRef(color2 ?? color); color2Ref.current = color2 ?? color;
   const activeRef = useRef(active); activeRef.current = active;
   const burstRef = useRef(0); burstRef.current = burst;
+  const dataRef = useRef<Uint8Array<ArrayBuffer>>(new Uint8Array(0));
 
   useEffect(() => {
     const canvas = canvasRef.current; if (!canvas) return;
     const ctx = canvas.getContext("2d"); if (!ctx) return;
-    let raf = 0; let t = 0;
-    const bins = analyser ? analyser.frequencyBinCount : 0;
-    const data = analyser ? new Uint8Array(bins) : new Uint8Array(0);
+    let raf = 0; let t = 0; let stopped = false;
     let pulse = 0; let lastBurst = 0;
     let smoothBass = 0; let smoothTreble = 0; // exponential smoothing + decay
+    let hidden = document.hidden || !document.hasFocus();
+
+    const bins = analyser ? analyser.frequencyBinCount : 0;
+    dataRef.current = analyser ? new Uint8Array(bins) : new Uint8Array(0);
+    const data = dataRef.current; // ONE reusable `Uint8Array`, no per-frame allocations.
 
     const resize = () => { const dpr = window.devicePixelRatio || 1; const r = canvas.getBoundingClientRect(); canvas.width = Math.max(1, r.width * dpr); canvas.height = Math.max(1, r.height * dpr); ctx.setTransform(dpr, 0, 0, dpr, 0, 0); };
-    resize(); window.addEventListener("resize", resize);
+    const stop = () => { if (raf) cancelAnimationFrame(raf); raf = 0; };
+    const schedule = () => { if (!stopped && !hidden && !raf) raf = requestAnimationFrame(draw); };
 
     const draw = () => {
+      raf = 0;
+      if (stopped || hidden) return;
       const r = canvas.getBoundingClientRect(); const w = r.width; const h = r.height; ctx.clearRect(0, 0, w, h);
       let bass = 0; let treble = 0;
       if (analyser && activeRef.current) {
@@ -65,10 +72,30 @@ export function WaveCanvas({ analyser, color, color2, active, burst = 0 }: { ana
       }
       // treble sparkles
       if (smoothTreble > 0.12) { for (let i = 0; i < 12; i++) { const a = Math.random() * Math.PI * 2; const rr = baseR * (0.9 + Math.random() * 0.5); ctx.beginPath(); ctx.arc(cx + Math.cos(a) * rr, cy + Math.sin(a) * rr, 1 + Math.random() * 2, 0, Math.PI * 2); ctx.fillStyle = hexA("#ffffff", Math.min(0.8, smoothTreble)); ctx.fill(); } }
-      raf = requestAnimationFrame(draw);
+      schedule();
     };
-    raf = requestAnimationFrame(draw);
-    return () => { cancelAnimationFrame(raf); window.removeEventListener("resize", resize); };
+
+    const syncVisibility = () => {
+      hidden = document.hidden || !document.hasFocus();
+      if (hidden) stop(); else schedule();
+    };
+
+    resize(); window.addEventListener("resize", resize);
+    document.addEventListener("visibilitychange", syncVisibility);
+    window.addEventListener("blur", syncVisibility);
+    window.addEventListener("focus", syncVisibility);
+    window.addEventListener("pagehide", syncVisibility);
+    schedule();
+
+    return () => {
+      stopped = true; stop();
+      window.removeEventListener("resize", resize);
+      document.removeEventListener("visibilitychange", syncVisibility);
+      window.removeEventListener("blur", syncVisibility);
+      window.removeEventListener("focus", syncVisibility);
+      window.removeEventListener("pagehide", syncVisibility);
+      dataRef.current = new Uint8Array(0);
+    };
   }, [analyser]);
 
   return <canvas ref={canvasRef} className="h-full w-full" />;

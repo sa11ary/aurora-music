@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { api, errorMessage, humanizeError } from "../lib/api";
 import { useLibrary } from "../state/LibraryContext";
@@ -18,6 +18,13 @@ function appendTracks(prev: Track[], incoming: Track[]): Track[] {
   return out;
 }
 
+function isPlayableTrack(track: Track): boolean {
+  const title = (track.title || "").trim().toLowerCase();
+  if (!track.id || !title || title === "private video" || title === "deleted video" || title === "unavailable video") return false;
+  if (title === "private" || title === "deleted") return false;
+  return true;
+}
+
 export function PlaylistView({ playlistId }: { playlistId: string }) {
   const { library, loading: libraryLoading, platform, spotifyLibrary } = useLibrary();
   const toast = useToast();
@@ -25,6 +32,7 @@ export function PlaylistView({ playlistId }: { playlistId: string }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [progress, setProgress] = useState<{ loaded: number; total: number | null } | null>(null);
+  const [sourceTotal, setSourceTotal] = useState<number | null>(null);
   const [doctorOpen, setDoctorOpen] = useState(false);
   const requestToken = useRef(0);
 
@@ -32,11 +40,12 @@ export function PlaylistView({ playlistId }: { playlistId: string }) {
 
   const load = useCallback(async () => {
     const token = ++requestToken.current;
-    setLoading(true); setError(null); setProgress(null); setTracks([]);
+    setLoading(true); setError(null); setProgress(null); setSourceTotal(null); setTracks([]);
     try {
       const result = platform === "spotify" ? await api.spotifyPlaylist(playlistId) : await api.playlist(playlistId);
       if (token !== requestToken.current) return;
       setTracks(result);
+      setSourceTotal((current) => current ?? result.length);
     } catch (cause) {
       if (token !== requestToken.current) return;
       const message = humanizeError(errorMessage(cause));
@@ -57,6 +66,7 @@ export function PlaylistView({ playlistId }: { playlistId: string }) {
     void listen<PlaylistProgress>("playlist-progress", (event) => {
       if (!active || event.payload.playlist_id !== playlistId) return;
       setProgress({ loaded: event.payload.loaded, total: event.payload.total ?? null });
+      if (event.payload.total != null) setSourceTotal(event.payload.total);
     }).then((fn) => { if (active) unlisten = fn; else fn(); });
     return () => { active = false; unlisten?.(); };
   }, [playlistId]);
@@ -66,14 +76,25 @@ export function PlaylistView({ playlistId }: { playlistId: string }) {
     void listen<PlaylistPageEvent>("playlist-page", (event) => {
       if (!active || event.payload.playlist_id !== playlistId) return;
       setLoading(false);
+      if (event.payload.total != null) setSourceTotal(event.payload.total);
       if (event.payload.tracks.length > 0) setTracks((prev) => appendTracks(prev, event.payload.tracks));
     }).then((fn) => { if (active) unlistenPage = fn; else fn(); });
     void listen<PlaylistPageEvent>("playlist-updated", (event) => {
       if (!active || event.payload.playlist_id !== playlistId) return;
       setLoading(false); setTracks(event.payload.tracks);
+      if (event.payload.total != null) setSourceTotal(event.payload.total);
     }).then((fn) => { if (active) unlistenUpdate = fn; else fn(); });
     return () => { active = false; unlistenPage?.(); unlistenUpdate?.(); };
   }, [playlistId]);
+
+  const playableTracks = useMemo(() => tracks.filter(isPlayableTrack), [tracks]);
+  const hiddenCount = Math.max(0, (sourceTotal ?? tracks.length) - playableTracks.length);
+
+  useEffect(() => {
+    window.dispatchEvent(new CustomEvent("aurora:playlist-count", {
+      detail: { playlistId, count: playableTracks.length, hiddenCount },
+    }));
+  }, [playlistId, playableTracks.length, hiddenCount]);
 
   const isUserYtPlaylist = platform === "youtube" && playlistId !== "LL" && !playlistId.startsWith("spotify");
 
@@ -90,17 +111,18 @@ export function PlaylistView({ playlistId }: { playlistId: string }) {
       kind="Плейлист"
       title={playlist?.title ?? "Плейлист"}
       description={playlist?.description}
-      cover={playlist?.cover ?? tracks[0]?.cover}
-      tracks={tracks}
+      cover={playlist?.cover ?? playableTracks[0]?.cover}
+      tracks={playableTracks}
       loading={loading}
       error={error}
       progress={progress}
+      hiddenCount={hiddenCount}
       removable={isUserYtPlaylist}
       onRemove={onRemoveTrack}
       onDoctor={() => setDoctorOpen(true)}
       onRetry={() => { if (platform === "spotify") void api.spotifyRefreshPlaylist(playlistId); void load(); }}
     />
-    {doctorOpen && <PlaylistDoctor playlistId={playlistId} tracks={tracks} kind="youtube" onClose={()=>{setDoctorOpen(false);void load();}} />}
+    {doctorOpen && <PlaylistDoctor playlistId={playlistId} tracks={playableTracks} kind="youtube" onClose={()=>{setDoctorOpen(false);void load();}} />}
     </>
   );
 }

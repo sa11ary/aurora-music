@@ -13,6 +13,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api, errorMessage, humanizeError } from "../lib/api";
 import { fallbackPalette } from "../lib/colors";
+import { parseTrackArtists } from "../lib/artists";
 import { useEqualizer } from "../lib/useEqualizer";
 import { useToast } from "./ToastContext";
 import type { RGB, Track } from "../types";
@@ -21,6 +22,26 @@ export type RepeatMode = "off" | "all" | "one";
 export type ShuffleMode = "off" | "normal" | "smart";
 
 function isHttpUrl(s: string): boolean { return /^https?:\/\//i.test(s); }
+
+function artistNameKey(artist: string): string {
+  return artist.trim().toLowerCase().replace(/\s*[-–—]\s*(topic|vevo|official.*)$/i, "").replace(/\s+/g, " ");
+}
+function artistKeysForTrack(artist: string, title = ""): string[] {
+  const parsed = parseTrackArtists(artist, title);
+  const source = parsed.length > 0 ? parsed : [artist];
+  return source.map(artistNameKey).filter(Boolean);
+}
+function artistMatches(artist: string, title: string, key: string): boolean { return artistKeysForTrack(artist, title).includes(key); }
+function artistMatchesAny(artist: string, title: string, keys: string[]): boolean {
+  if (keys.length === 0) return false;
+  return artistKeysForTrack(artist, title).some((key) => keys.includes(key));
+}
+function trackKey(t: { artist: string; title: string }): string { return `${t.artist}::${t.title}`.toLowerCase().trim(); }
+
+function notifyWaveSkip(t: Track): void {
+  void api.waveRecord(t.artist, t.title, "skip", t.id).catch(() => undefined);
+  window.dispatchEvent(new CustomEvent<Track>("aurora:wave-skip", { detail: t }));
+}
 
 /** `play()` aborted because `pause()` / a new `load()` interrupted it — harmless, never a red toast. */
 function isAbortError(error: unknown): boolean {
@@ -107,6 +128,10 @@ interface PlayerContextValue {
   removeFromQueue: (index: number) => void;
   /** «Моя волна» infinite-stream mode. */
   setWaveMode: (on: boolean) => void;
+  /** Remove current + remaining tracks by artist; insert replacements at current position and advance. */
+  removeArtistAndReplace: (artist: string, replacements: Track[]) => void;
+  /** Insert recommendations at the front of immediate up-next; returns count inserted. */
+  addNextTracks: (tracks: Track[]) => number;
   /** Register a callback invoked when the wave needs more tracks appended. */
   setWaveMore: (handler: (() => void) | null) => void;
 }
@@ -374,9 +399,13 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     } catch (error) {
       if (token !== loadToken.current) return;
       if (isAbortError(error)) {
-        // `play()` / `pause()` / `load()` race — harmless; don't roll back, don't toast.
-        setLoading(false);
-        return;
+        // `play()` / `pause()` / `load()` race — harmless; don't toast.
+        isCrossfadingRef.current = false;
+        if (inactiveEl.paused) {
+          audioRef.current = activeEl; activeChannelRef.current = wasA ? "A" : "B";
+          stopChannel(inactiveEl); resetGains(activeChannelRef.current); // restore old audible channel
+        } else resetGains(activeChannelRef.current);
+        setLoading(false); return;
       }
       // Roll back to the channel that was already playing.
       audioRef.current = activeEl;
@@ -554,6 +583,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   // "Следующий трек" / auto-advance: strictly follow the current queue order.
   // When Shuffle is on, `queue` IS the Fisher-Yates shuffled queue (no random-on-the-fly).
   const next = useCallback((crossfadeSecs?: number) => {
+    const leaving = queueRef.current[indexRef.current] ?? trackRef.current;
+    if (waveModeRef.current && leaving && progressRef.current < 15 && !seekedCurrentTrackRef.current) notifyWaveSkip(leaving);
     recordCurrentOutcome("completed"); recordCurrentOutcome("skipped"); // full listen + early-skip tracking
     const currentQueue = queueRef.current;
     const upNext = upNextRef.current;
@@ -571,6 +602,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   nextRef.current = next;
 
   const previous = useCallback(() => {
+    const leaving = queueRef.current[indexRef.current] ?? trackRef.current;
+    if (waveModeRef.current && leaving && progressRef.current < 15 && !seekedCurrentTrackRef.current) notifyWaveSkip(leaving);
     recordCurrentOutcome("completed"); recordCurrentOutcome("skipped");
     const currentQueue = queueRef.current;
     if (currentQueue.length === 0) return;
@@ -952,11 +985,54 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     }
   }, [loadAndPlay, setIndex, setQueue]);
 
+  const removeArtistAndReplace = useCallback((artist: string, replacements: Track[]) => {
+    const dislikedKeys = artistKeysForTrack(artist); if (dislikedKeys.length === 0) return;
+    const current = queueRef.current.slice();
+    const cur = indexRef.current;
+    if (current.length === 0) return;
+    const before = current.slice(0, cur);
+    const after = current.slice(cur + 1).filter((t) => !artistMatchesAny(t.artist, t.title, dislikedKeys));
+    // Prevent duplicate replacements against kept items.
+    const keptKeys = new Set<string>([...before.map(trackKey), ...after.map(trackKey)]);
+    const inserted: Track[] = [];
+    for (const t of replacements) {
+      if (!t.artist || !t.title) continue;
+      if (artistMatchesAny(t.artist, t.title, dislikedKeys)) continue;
+      const k = trackKey(t); if (keptKeys.has(k) || inserted.some((x) => trackKey(x) === k)) continue;
+      inserted.push(t);
+    }
+    const nextQueue = [...before, ...inserted, ...after];
+    const nextIndex = cur;
+    const nextTrack = nextQueue[nextIndex];
+    setQueue(nextQueue);
+    if (nextTrack) { setIndex(nextIndex); void loadAndPlay(nextTrack); return; }
+    setIndex(Math.max(0, Math.min(cur, nextQueue.length - 1)));
+    stopChannel(audioRef.current); setPlaying(false); setProgress(0);
+    void (waveModeRef.current ? waveMoreRef.current?.() : null);
+  }, [loadAndPlay, setIndex, setProgress, setPlaying, setQueue, stopChannel]);
+
   const setWaveMode = useCallback((on: boolean) => { waveModeRef.current = on; if (on) skippedTrackIds.current.clear(); }, []);
   const setWaveMore = useCallback((handler: (() => void) | null) => { waveMoreRef.current = handler; }, []);
 
   const addNext = useCallback((track: Track) => {
     upNextRef.current = [...upNextRef.current, track]; setUpNextQueueState(upNextRef.current);
+  }, []);
+
+  const addNextTracks = useCallback((tracks: Track[]): number => {
+    if (tracks.length === 0) return 0;
+    const seen = new Set(upNextRef.current.map(trackKey));
+    const current = trackRef.current; if (current) seen.add(trackKey(current));
+    for (const t of queueRef.current) seen.add(trackKey(t));
+    const fresh: Track[] = [];
+    for (const t of tracks) {
+      if (!t.artist || !t.title) continue;
+      const k = trackKey(t); if (seen.has(k)) continue;
+      seen.add(k); fresh.push(t);
+    }
+    if (fresh.length === 0) return 0;
+    // Put recommendations at the FRONT of immediate up-next, preserving remaining up-next.
+    upNextRef.current = [...fresh, ...upNextRef.current]; setUpNextQueueState(upNextRef.current);
+    return fresh.length;
   }, []);
   const removeUpNext = useCallback((index: number) => { upNextRef.current = upNextRef.current.filter((_, i) => i !== index); setUpNextQueueState(upNextRef.current); }, []);
   const clearUpNext = useCallback(() => { upNextRef.current = []; setUpNextQueueState([]); }, []);
@@ -1000,6 +1076,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       jumpTo,
       appendQueue,
       removeFromQueue,
+      removeArtistAndReplace,
+      addNextTracks,
       setWaveMode,
       setWaveMore,
     }),
@@ -1036,6 +1114,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       jumpTo,
       appendQueue,
       removeFromQueue,
+      removeArtistAndReplace,
+      addNextTracks,
       setWaveMode,
       setWaveMore,
     ],

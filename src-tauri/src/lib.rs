@@ -1,20 +1,20 @@
 mod audio_proxy;
 mod auth;
-mod spotify;
-mod smart_playlists;
-mod sync;
 mod commands;
 mod demo;
 mod media;
 mod models;
+mod smart_playlists;
+mod spotify;
 mod state;
+mod sync;
 mod tray;
 mod updater;
 mod wave_engine;
 mod youtube;
 mod ytdlp;
 
-use std::{fs, ffi::c_void};
+use std::{ffi::c_void, fs};
 
 use tauri::{Manager, WindowEvent};
 
@@ -34,6 +34,62 @@ fn window_handle_ptr(window: &tauri::WebviewWindow) -> *mut c_void {
 #[cfg(not(windows))]
 fn window_handle_ptr(_window: &tauri::WebviewWindow) -> *mut c_void {
     std::ptr::null_mut()
+}
+
+#[cfg(windows)]
+fn install_webview2_process_failed(
+    window: &tauri::WebviewWindow,
+    app: &tauri::AppHandle,
+    crash_log: std::path::PathBuf,
+) {
+    let app = app.clone();
+    let _ = window.with_webview(move |platform| {
+        let controller = platform.controller();
+        let Ok(core) = (unsafe { controller.CoreWebView2() }) else {
+            return;
+        };
+        let mut token: i64 = 0;
+        let recover_app = app.clone();
+        let recover_core = core.clone();
+        let recover_log = crash_log.clone();
+        let handler =
+            webview2_com::ProcessFailedEventHandler::create(Box::new(move |sender, args| {
+                let mut kind =
+                    webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_PROCESS_FAILED_KIND(
+                        0,
+                    );
+                if let Some(args) = args {
+                    let _ = unsafe { args.ProcessFailedKind(&mut kind) };
+                }
+                let message = format!(
+                    "time={}\nWebView2 ProcessFailed kind={} sender={} app={}\n---",
+                    chrono_free_now(),
+                    kind.0,
+                    sender.is_some(),
+                    recover_app.package_info().name,
+                );
+                let _ = commands::append_crash_log_line(&recover_log, &message);
+
+                // Renderer / frame / GPU recovery: reload the webview and restore window.
+                let core = sender.unwrap_or_else(|| recover_core.clone());
+                let _ = unsafe { core.Reload() };
+                if let Some(window) = recover_app.get_webview_window("main") {
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
+                Ok(())
+            }));
+        let _ = unsafe { core.add_ProcessFailed(&handler, &mut token) };
+    });
+}
+
+#[cfg(windows)]
+fn chrono_free_now() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!("unix:{secs}")
 }
 
 pub fn run() {
@@ -62,6 +118,9 @@ pub fn run() {
             let window = app
                 .get_webview_window("main")
                 .ok_or_else(|| "Не найдено главное окно".to_string())?;
+
+            #[cfg(windows)]
+            install_webview2_process_failed(&window, app.handle(), config_dir.join("crash.log"));
 
             #[cfg(target_os = "windows")]
             {
@@ -118,6 +177,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            commands::append_crash_log,
             commands::get_status,
             commands::save_credentials,
             commands::oauth_login,

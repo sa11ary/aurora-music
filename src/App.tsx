@@ -6,6 +6,7 @@ import { LibraryProvider, useLibrary } from "./state/LibraryContext";
 import { PlayerProvider, usePlayer } from "./state/PlayerContext";
 import { JamProvider } from "./state/JamContext";
 import { WaveProvider } from "./state/WaveContext";
+import { GlobalErrorBoundary } from "./components/GlobalErrorBoundary";
 import { MyWaveView } from "./components/MyWaveView";
 import { Spotlight } from "./components/Spotlight";
 import { ArtistView } from "./components/ArtistView";
@@ -35,7 +36,9 @@ export default function App() {
         <PlayerProvider>
           <JamProvider>
             <WaveProvider>
-              <Shell />
+              <GlobalErrorBoundary>
+                <Shell />
+              </GlobalErrorBoundary>
             </WaveProvider>
           </JamProvider>
         </PlayerProvider>

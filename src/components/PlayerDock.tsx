@@ -1,6 +1,7 @@
 import { useEffect, useState, type CSSProperties } from "react";
 import { motion } from "framer-motion";
 import {
+  Heart,
   ListMusic,
   Loader2,
   Pause,
@@ -11,6 +12,7 @@ import {
   Sparkles,
   SkipBack,
   SkipForward,
+  ThumbsDown,
   Volume1,
   Volume2,
   VolumeX,
@@ -30,10 +32,12 @@ import { Cover } from "./Cover";
 import { AddToPlaylist } from "./AddToPlaylist";
 import { ArtistLinks } from "./ArtistLinks";
 import { Equalizer } from "./Equalizer";
+import { useWave } from "../state/WaveContext";
 
 export function PlayerDock() {
   const player = usePlayer();
   const jam = useJam();
+  const wave = useWave();
   const [eqOpen, setEqOpen] = useState(false);
   const [lyricsOpen, setLyricsOpen] = useState(false);
   const [shuffleOpen, setShuffleOpen] = useState(false);
@@ -139,6 +143,16 @@ export function PlayerDock() {
               <DockButton label="Следующий" onClick={() => { player.next(); }} disabled={!hasTrack || !jam.canControl()}>
                 <SkipForward className="h-[17px] w-[17px] fill-current" />
               </DockButton>
+              {wave.running && hasTrack && (
+                <>
+                  <DockButton label="Лайк" title="❤️ Лайк" active={wave.isLikedCurrent} onClick={wave.likeCurrent}>
+                    <Heart className="h-[15px] w-[15px]" fill={wave.isLikedCurrent ? "currentColor" : "none"} />
+                  </DockButton>
+                  <DockButton label="Не нравится" title="👎 Не нравится" active={wave.isDislikedCurrent} onClick={wave.dislikeCurrent}>
+                    <ThumbsDown className="h-[15px] w-[15px]" fill={wave.isDislikedCurrent ? "currentColor" : "none"} />
+                  </DockButton>
+                </>
+              )}
               <DockButton
                 label="Повтор"
                 active={player.repeat !== "off"}
@@ -226,12 +240,14 @@ function ShuffleModeMenu({ mode, onClose, onSelect }: { mode:"off"|"normal"|"sma
 function DockButton({
   children,
   label,
+  title,
   onClick,
   active = false,
   disabled = false,
 }: {
   children: React.ReactNode;
   label: string;
+  title?: string;
   onClick: () => void;
   active?: boolean;
   disabled?: boolean;
@@ -240,7 +256,7 @@ function DockButton({
     <motion.button
       type="button"
       aria-label={label}
-      title={label}
+      title={title ?? label}
       whileHover={{ scale: disabled ? 1 : 1.12, backgroundColor: disabled ? undefined : "rgba(255,255,255,0.08)" }}
       whileTap={{ scale: disabled ? 1 : 0.9 }}
       onClick={onClick}

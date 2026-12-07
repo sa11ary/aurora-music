@@ -35,6 +35,8 @@ interface WaveContextValue {
   shake: () => Promise<void>;
   likeCurrent: () => void;
   dislikeCurrent: () => void;
+  isLikedCurrent: boolean;
+  isDislikedCurrent: boolean;
   burst: number;
   waveColor: string;
   waveColor2: string;
@@ -64,14 +66,40 @@ export function WaveProvider({ children }: { children: ReactNode }) {
   const seedRef = useRef<WaveSeed | null>(null); seedRef.current = seed;
   const [burst, setBurst] = useState(0);
   const [recentlyPlayed, setRecentlyPlayed] = useState<{ artist: string; title: string; at: number }[]>([]);
+  const [likedTracks, setLikedTracks] = useState<{ artist: string; title: string }[]>([]);
+  const [dislikedTracks, setDislikedTracks] = useState<{ artist: string; title: string }[]>([]);
 
   const refreshRecent = useCallback(async () => { const p = await api.waveProfile(); setRecentlyPlayed((p?.recentlyPlayed ?? []).slice(0, 8)); }, []);
 
   useEffect(() => {
-    void api.waveProfile().then((p) => { if (p?.filters) setFiltersState({ ...DEFAULT_FILTERS, ...p.filters }); setRecentlyPlayed((p?.recentlyPlayed ?? []).slice(0, 8)); }).catch(() => undefined);
+    void api.waveProfile().then((p) => {
+      if (p?.filters) setFiltersState({ ...DEFAULT_FILTERS, ...p.filters });
+      setRecentlyPlayed((p?.recentlyPlayed ?? []).slice(0, 8));
+      setLikedTracks(p?.likedTracks ?? []);
+      setDislikedTracks(p?.dislikedTracks ?? []);
+    }).catch(() => undefined);
   }, []);
 
   const appendQueue = player.appendQueue;
+
+  const requestRecommendations = useCallback(async (seed: WaveSeed | null, count: number, extraExclude: string[] = []): Promise<Track[]> => {
+    const existing = player.queue.map(trackKey);
+    const current = player.track ? [trackKey(player.track)] : [];
+    const exclude = [...existing, ...current, ...extraExclude];
+    try { return await api.waveGenerate(filtersRef.current, seed, count, exclude); }
+    catch { return []; }
+  }, [player.queue, player.track]);
+
+  const rebuildSkipped = useCallback(async () => {
+    if (!runningRef.current) return;
+    const replacements = await requestRecommendations(player.track ? { kind: "artist", artist: player.track.artist, title: player.track.title, trackId: player.track.id } : null, 5);
+    player.addNextTracks(replacements.slice(0, 4));
+  }, [player, requestRecommendations]);
+
+  const injectLikedRecommendations = useCallback(async (t: Track) => {
+    const replacements = await requestRecommendations({ kind: "artist", artist: t.artist, title: t.title, trackId: t.id }, 5, [trackKey(t)]);
+    player.addNextTracks(replacements.slice(0, 3)); // 2–3 fresh hits by this artist + related artists
+  }, [player, requestRecommendations]);
 
   const ensureMore = useCallback(async () => {
     if (!runningRef.current || loadingMoreRef.current || adjustingRef.current) return;
@@ -93,6 +121,12 @@ export function WaveProvider({ children }: { children: ReactNode }) {
     player.setWaveMore(() => { void ensureMoreRef.current(); });
     return () => player.setWaveMore(null);
   }, [player]);
+
+  useEffect(() => {
+    const onSkip = () => { void rebuildSkipped(); };
+    window.addEventListener("aurora:wave-skip", onSkip);
+    return () => window.removeEventListener("aurora:wave-skip", onSkip);
+  }, [rebuildSkipped]);
 
   // append + prefetch when 15 seconds remain OR at last queued track
   const { progress, duration } = progressValue;
@@ -144,21 +178,37 @@ export function WaveProvider({ children }: { children: ReactNode }) {
 
   const likeCurrent = useCallback(() => {
     const t = player.track; if (!t) return;
-    void api.waveRecord(t.artist, t.title, "like", t.id).catch(() => undefined);
+    const k = trackKey(t); const wasLiked = likedTracks.some((x) => trackKey(x) === k);
+    // Optimistic 0 ms + durable `liked_tracks.json` + `wave_profile.json`.
+    setLikedTracks((prev) => [...prev.filter((x) => trackKey(x) !== k), { artist: t.artist, title: t.title }]);
+    setDislikedTracks((prev) => prev.filter((x) => trackKey(x) !== k));
     setBurst((b) => b + 1);
     toastRef.current("❤️ Добавлено во вкус Моей волны", "success");
-  }, [player.track]);
+    void api.waveRecord(t.artist, t.title, "like", t.id).then(refreshRecent).catch(() => undefined);
+    if (runningRef.current && !wasLiked) void injectLikedRecommendations(t);
+  }, [player.track, likedTracks, injectLikedRecommendations, refreshRecent]);
 
   const dislikeCurrent = useCallback(() => {
     const t = player.track; if (!t) return;
-    const idx = player.index;
-    void api.waveRecord(t.artist, t.title, "dislike", t.id).catch(() => undefined);
-    void api.waveRecord(t.artist, t.title, "skip", t.id).catch(() => undefined);
-    player.removeFromQueue(idx); // skip + exclude current
-    void ensureMore();
-  }, [ensureMore, player]);
+    const k = trackKey(t); const artist = t.artist; const artistPrefix = artist.trim().toLowerCase();
+    // Optimistic 0 ms + permanent `disliked_tracks.json`; artist is hard-filtered in `wave_engine`.
+    setDislikedTracks((prev) => [...prev.filter((x) => trackKey(x) !== k), { artist, title: t.title }]);
+    setLikedTracks((prev) => prev.filter((x) => trackKey(x) !== k));
+    setBurst((b) => b + 1);
+    toastRef.current("👎 Не будем рекомендовать этот трек и артиста", "info");
+    void (async () => {
+      try { await api.waveRecord(artist, t.title, "dislike", t.id); } catch { /* local instant UX stays */ }
+      const replacements = await requestRecommendations(null, 6, [k, artistPrefix]);
+      player.removeArtistAndReplace(artist, replacements);
+    })();
+  }, [player, requestRecommendations]);
 
-  const likeRecent = useCallback((artist: string, title: string) => { void api.waveRecord(artist, title, "like", "").then(refreshRecent).catch(() => undefined); setBurst((b) => b + 1); }, [refreshRecent]);
+  const likeRecent = useCallback((artist: string, title: string) => {
+    const k = trackKey({ artist, title });
+    setLikedTracks((prev) => [...prev.filter((x) => trackKey(x) !== k), { artist, title }]);
+    setDislikedTracks((prev) => prev.filter((x) => trackKey(x) !== k));
+    void api.waveRecord(artist, title, "like", "").then(refreshRecent).catch(() => undefined); setBurst((b) => b + 1);
+  }, [refreshRecent]);
   const replayRecent = useCallback((artist: string, title: string) => { void startWave({ kind: "track", artist, title, trackId: "" }); }, [startWave]);
 
   const [waveColor, waveColor2] = useMemo(() => {
@@ -174,9 +224,9 @@ export function WaveProvider({ children }: { children: ReactNode }) {
 
   const value = useMemo<WaveContextValue>(() => ({
     filters, setFilters, resetFilters, hasActiveFilters, running, loadingMore, seed,
-    startWave, stopWave, shake, likeCurrent, dislikeCurrent, burst, waveColor, waveColor2,
+    startWave, stopWave, shake, likeCurrent, dislikeCurrent, isLikedCurrent: Boolean(player.track && likedTracks.some((x) => trackKey(x) === trackKey(player.track!))), isDislikedCurrent: Boolean(player.track && dislikedTracks.some((x) => trackKey(x) === trackKey(player.track!))), burst, waveColor, waveColor2,
     adjusting, recentlyPlayed, replayRecent, likeRecent,
-  }), [filters, setFilters, resetFilters, hasActiveFilters, running, loadingMore, seed, startWave, stopWave, shake, likeCurrent, dislikeCurrent, burst, waveColor, waveColor2, adjusting, recentlyPlayed, replayRecent, likeRecent]);
+  }), [filters, setFilters, resetFilters, hasActiveFilters, running, loadingMore, seed, startWave, stopWave, shake, likeCurrent, dislikeCurrent, likedTracks, dislikedTracks, player.track, burst, waveColor, waveColor2, adjusting, recentlyPlayed, replayRecent, likeRecent]);
 
   return <WaveContext.Provider value={value}>{children}</WaveContext.Provider>;
 }

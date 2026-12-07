@@ -19,6 +19,7 @@ interface CollectionViewProps {
   icon?: ReactNode;
   onRetry?: () => void;
   progress?: { loaded: number; total: number | null } | null;
+  hiddenCount?: number;
   removable?: boolean;
   onRemove?: (track: Track) => void;
   onDoctor?: () => void;
@@ -36,6 +37,7 @@ export function CollectionView({
   icon,
   onRetry,
   progress,
+  hiddenCount = 0,
   removable = false,
   onRemove,
   onDoctor,
@@ -143,7 +145,9 @@ export function CollectionView({
               </p>
             )}
             <div className="mt-4 flex flex-wrap items-center gap-2 text-[11.5px] text-white/38">
-              <span>{pluralTracks(tracks.length)}</span>
+              <span title={hiddenCount > 0 ? `${hiddenCount} скрытых / недоступных элементов` : undefined}>
+                {pluralTracks(tracks.length)}
+              </span>
               {totalSeconds > 0 && (
                 <>
                   <span className="text-white/15">•</span>

@@ -11,6 +11,27 @@ use crate::{
     youtube, ytdlp,
 };
 
+// ---- Crash diagnostics (renderer recovery + global JS ErrorBoundary) ------
+
+pub fn append_crash_log_line(path: &std::path::Path, message: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    use std::io::Write;
+    writeln!(file, "{}", message).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn append_crash_log(state: State<'_, AppState>, message: String) -> Result<(), String> {
+    let path = state.config_path.with_file_name("crash.log");
+    append_crash_log_line(&path, &message)
+}
+
 #[tauri::command]
 pub fn get_status(state: State<'_, AppState>) -> AuthStatus {
     state.status()
@@ -130,7 +151,9 @@ fn netscape_cookie_file(cookies: &[tauri::webview::Cookie<'static>]) -> Option<S
     );
     let mut count = 0usize;
     for c in cookies {
-        let Some(domain) = c.domain().map(|d| d.to_string()) else { continue };
+        let Some(domain) = c.domain().map(|d| d.to_string()) else {
+            continue;
+        };
         let lower = domain.to_lowercase();
         if !(lower.ends_with("youtube.com") || lower.ends_with("google.com")) {
             continue;
@@ -140,22 +163,40 @@ fn netscape_cookie_file(cookies: &[tauri::webview::Cookie<'static>]) -> Option<S
         if name.is_empty() || value.contains('\t') || value.contains('\n') || value.contains('\r') {
             continue;
         }
-        let include_subdomains = if domain.starts_with('.') { "TRUE" } else { "FALSE" };
+        let include_subdomains = if domain.starts_with('.') {
+            "TRUE"
+        } else {
+            "FALSE"
+        };
         let path = c.path().unwrap_or("/");
-        let secure = if c.secure().unwrap_or(false) { "TRUE" } else { "FALSE" };
-        let expiry = c.expires_datetime().map(|d| d.unix_timestamp()).unwrap_or(0);
+        let secure = if c.secure().unwrap_or(false) {
+            "TRUE"
+        } else {
+            "FALSE"
+        };
+        let expiry = c
+            .expires_datetime()
+            .map(|d| d.unix_timestamp())
+            .unwrap_or(0);
         out.push_str(&format!(
             "{domain}\t{include_subdomains}\t{path}\t{secure}\t{expiry}\t{name}\t{value}\n"
         ));
         count += 1;
     }
-    if count == 0 { None } else { Some(out) }
+    if count == 0 {
+        None
+    } else {
+        Some(out)
+    }
 }
 
 /// Open a dedicated WebView2 sign-in window, wait for YouTube session cookies,
 /// write `%APPDATA%\com.aurora.music\cookies.txt`, close the window automatically.
 #[tauri::command]
-pub async fn youtube_login(app: AppHandle, state: State<'_, AppState>) -> Result<AuthStatus, String> {
+pub async fn youtube_login(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<AuthStatus, String> {
     // Never `close()` + recreate: WebView2 rejects a second controller on the shared
     // profile while the first is still being torn down (`HRESULT(0x8007139F)`).
     if let Some(win) = app.get_webview_window(YOUTUBE_LOGIN_LABEL) {
@@ -216,7 +257,10 @@ pub async fn youtube_login(app: AppHandle, state: State<'_, AppState>) -> Result
 
 /// Save a manually chosen cookie file into `%APPDATA%\com.aurora.music\cookies.txt`.
 #[tauri::command]
-pub fn import_cookies_text(state: State<'_, AppState>, content: String) -> Result<AuthStatus, String> {
+pub fn import_cookies_text(
+    state: State<'_, AppState>,
+    content: String,
+) -> Result<AuthStatus, String> {
     let trimmed = content.trim();
     if trimmed.is_empty() {
         return Err("Файл cookies пуст.".into());
@@ -224,7 +268,10 @@ pub fn import_cookies_text(state: State<'_, AppState>, content: String) -> Resul
     // Netscape cookie files for YouTube contain `.youtube.com` / `.google.com` domains.
     let lower = trimmed.to_lowercase();
     if !(lower.contains("youtube") || lower.contains("google")) {
-        return Err("В файле нет cookies YouTube. Выберите cookies.txt, экспортированный из браузера.".into());
+        return Err(
+            "В файле нет cookies YouTube. Выберите cookies.txt, экспортированный из браузера."
+                .into(),
+        );
     }
     let path = state.default_cookies_path();
     if let Some(parent) = path.parent() {
@@ -274,10 +321,7 @@ pub async fn search_tracks(
 }
 
 #[tauri::command]
-pub async fn resolve_track(
-    state: State<'_, AppState>,
-    video_id: String,
-) -> Result<String, String> {
+pub async fn resolve_track(state: State<'_, AppState>, video_id: String) -> Result<String, String> {
     // Spotify-sourced tracks carry `spotify::<artist>::<title>`; resolve audio via YouTube.
     if let Some(rest) = video_id.strip_prefix("spotify::") {
         let mut parts = rest.splitn(2, "::");
@@ -308,10 +352,15 @@ pub fn get_equalizer(state: State<'_, AppState>) -> crate::state::EqualizerSetti
 
 /// Persist 10-band equalizer settings to `%APPDATA%\com.aurora.music\config.json`.
 #[tauri::command]
-pub fn set_equalizer(state: State<'_, AppState>, equalizer: crate::state::EqualizerSettings) -> Result<(), String> {
+pub fn set_equalizer(
+    state: State<'_, AppState>,
+    equalizer: crate::state::EqualizerSettings,
+) -> Result<(), String> {
     let mut eq = equalizer;
     // clamp -12..+12, exactly 10 bands
-    eq.bands = (0..10).map(|i| eq.bands.get(i).copied().unwrap_or(0.0).clamp(-12.0, 12.0)).collect();
+    eq.bands = (0..10)
+        .map(|i| eq.bands.get(i).copied().unwrap_or(0.0).clamp(-12.0, 12.0))
+        .collect();
     let mut cfg = state.snapshot_config();
     cfg.equalizer = eq;
     state.save_config(&cfg)?;
@@ -322,110 +371,420 @@ pub fn set_equalizer(state: State<'_, AppState>, equalizer: crate::state::Equali
 #[tauri::command]
 pub fn get_crossfade(state: State<'_, AppState>) -> serde_json::Value {
     let cfg = state.snapshot_config();
-    let duration = if cfg.crossfade_duration <= 0 { 4 } else { cfg.crossfade_duration.clamp(1, 12) };
+    let duration = if cfg.crossfade_duration <= 0 {
+        4
+    } else {
+        cfg.crossfade_duration.clamp(1, 12)
+    };
     serde_json::json!({ "crossfade": cfg.crossfade, "crossfadeDuration": duration })
 }
 
 #[tauri::command]
-pub fn set_crossfade(state: State<'_, AppState>, crossfade: bool, crossfade_duration: i32) -> Result<(), String> {
-    let mut cfg = state.snapshot_config(); cfg.crossfade = crossfade; cfg.crossfade_duration = crossfade_duration.clamp(1, 12); state.save_config(&cfg)?; *state.config.lock().unwrap() = cfg; Ok(())
+pub fn set_crossfade(
+    state: State<'_, AppState>,
+    crossfade: bool,
+    crossfade_duration: i32,
+) -> Result<(), String> {
+    let mut cfg = state.snapshot_config();
+    cfg.crossfade = crossfade;
+    cfg.crossfade_duration = crossfade_duration.clamp(1, 12);
+    state.save_config(&cfg)?;
+    *state.config.lock().unwrap() = cfg;
+    Ok(())
 }
 
 // ---- Lazy real album titles (`album_cache.json`, Deezer, no YouTube quota) ----
 
-fn album_cache_path(state:&AppState)->std::path::PathBuf{ state.auth_path.with_file_name("album_cache.json") }
-fn read_album_cache(state:&AppState)->std::collections::HashMap<String,String>{ std::fs::read_to_string(album_cache_path(state)).ok().and_then(|r|serde_json::from_str(&r).ok()).unwrap_or_default() }
-fn write_album_cache(state:&AppState,m:&std::collections::HashMap<String,String>){ let p=album_cache_path(state); if let Some(parent)=p.parent(){let _=std::fs::create_dir_all(parent);} if let Ok(j)=serde_json::to_string(m){let _=std::fs::write(p,j);} }
+fn album_cache_path(state: &AppState) -> std::path::PathBuf {
+    state.auth_path.with_file_name("album_cache.json")
+}
+fn read_album_cache(state: &AppState) -> std::collections::HashMap<String, String> {
+    std::fs::read_to_string(album_cache_path(state))
+        .ok()
+        .and_then(|r| serde_json::from_str(&r).ok())
+        .unwrap_or_default()
+}
+fn write_album_cache(state: &AppState, m: &std::collections::HashMap<String, String>) {
+    let p = album_cache_path(state);
+    if let Some(parent) = p.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(j) = serde_json::to_string(m) {
+        let _ = std::fs::write(p, j);
+    }
+}
 
 #[tauri::command]
-pub async fn album_for_track(state:State<'_,AppState>, artist:String, title:String)->Result<String,String>{
-    let clean=crate::ytdlp::clean_track_title(&title); let key=format!("{}::{}",artist.trim().to_lowercase(),clean.trim().to_lowercase()); let key=key.split_whitespace().collect::<Vec<_>>().join(" ");
-    if let Some(hit)=read_album_cache(&state).get(&key){ return Ok(hit.clone()); }
-    let q=format!("{artist} {clean}"); let enc:String=url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
-    let url=format!("https://api.deezer.com/search?q={enc}&limit=1"); let mut out=String::new();
-    if let Ok(res)=state.http.get(url).send().await{ if let Ok(j)=res.json::<serde_json::Value>().await { out=j["data"].as_array().and_then(|a|a.first()).and_then(|x|x["album"]["title"].as_str()).unwrap_or_default().to_string(); } }
-    let mut cache=read_album_cache(&state); cache.insert(key,out.clone()); write_album_cache(&state,&cache); Ok(out) // negative cache avoids repeats; caller keeps `album`/hides placeholder
+pub async fn album_for_track(
+    state: State<'_, AppState>,
+    artist: String,
+    title: String,
+) -> Result<String, String> {
+    let clean = crate::ytdlp::clean_track_title(&title);
+    let key = format!(
+        "{}::{}",
+        artist.trim().to_lowercase(),
+        clean.trim().to_lowercase()
+    );
+    let key = key.split_whitespace().collect::<Vec<_>>().join(" ");
+    if let Some(hit) = read_album_cache(&state).get(&key) {
+        return Ok(hit.clone());
+    }
+    let q = format!("{artist} {clean}");
+    let enc: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
+    let url = format!("https://api.deezer.com/search?q={enc}&limit=1");
+    let mut out = String::new();
+    if let Ok(res) = state.http.get(url).send().await {
+        if let Ok(j) = res.json::<serde_json::Value>().await {
+            out = j["data"]
+                .as_array()
+                .and_then(|a| a.first())
+                .and_then(|x| x["album"]["title"].as_str())
+                .unwrap_or_default()
+                .to_string();
+        }
+    }
+    let mut cache = read_album_cache(&state);
+    cache.insert(key, out.clone());
+    write_album_cache(&state, &cache);
+    Ok(out) // negative cache avoids repeats; caller keeps `album`/hides placeholder
 }
 
 // ---- Local playlists (`%APPDATA%\com.aurora.music\local_playlists.json`) ----
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Default)]
 #[serde(rename_all = "camelCase", default)]
-pub struct LocalPlaylist { pub id: String, pub title: String, pub description: String, pub cover: String, pub track_count: u32, pub tracks: Vec<Track> }
+pub struct LocalPlaylist {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    pub cover: String,
+    pub track_count: u32,
+    pub tracks: Vec<Track>,
+}
 
-fn local_playlists_path(state: &AppState) -> std::path::PathBuf { state.auth_path.with_file_name("local_playlists.json") }
-fn read_local_playlists(state:&AppState)->Vec<LocalPlaylist>{ std::fs::read_to_string(local_playlists_path(state)).ok().and_then(|r|serde_json::from_str(&r).ok()).unwrap_or_default() }
-fn write_local_playlists(state:&AppState,v:&[LocalPlaylist])->Result<(),String>{ let p=local_playlists_path(state); if let Some(parent)=p.parent(){let _=std::fs::create_dir_all(parent);} std::fs::write(p,serde_json::to_string_pretty(v).map_err(|e|e.to_string())?).map_err(|e|e.to_string()) }
-
-#[tauri::command]
-pub fn local_playlists(state:State<'_,AppState>)->Vec<Playlist>{ read_local_playlists(&state).into_iter().map(|p|Playlist{id:p.id,title:p.title,description:p.description,cover:p.cover,track_count:p.tracks.len() as u32}).collect() }
-
-#[tauri::command]
-pub fn local_create_playlist(state:State<'_,AppState>, title:String)->Result<Playlist,String>{
-    let mut all=read_local_playlists(&state); let nanos=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d|d.as_nanos()).unwrap_or(0); let id=format!("local-{nanos}");
-    let pl=LocalPlaylist{ id:id.clone(), title: if title.trim().is_empty(){"Мой плейлист".into()}else{title.trim().to_string()}, description:String::new(), cover:String::new(), track_count:0, tracks:Vec::new() };
-    let out=Playlist{id:pl.id.clone(),title:pl.title.clone(),description:pl.description.clone(),cover:pl.cover.clone(),track_count:0}; all.push(pl); write_local_playlists(&state,&all)?; Ok(out)
+fn local_playlists_path(state: &AppState) -> std::path::PathBuf {
+    state.auth_path.with_file_name("local_playlists.json")
+}
+fn read_local_playlists(state: &AppState) -> Vec<LocalPlaylist> {
+    std::fs::read_to_string(local_playlists_path(state))
+        .ok()
+        .and_then(|r| serde_json::from_str(&r).ok())
+        .unwrap_or_default()
+}
+fn write_local_playlists(state: &AppState, v: &[LocalPlaylist]) -> Result<(), String> {
+    let p = local_playlists_path(state);
+    if let Some(parent) = p.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(
+        p,
+        serde_json::to_string_pretty(v).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub fn local_add_to_playlist(state:State<'_,AppState>, playlist_id:String, track:Track)->Result<(),String>{
-    let mut all=read_local_playlists(&state); let Some(pl)=all.iter_mut().find(|p|p.id==playlist_id) else { return Err("Локальный плейлист не найден".into()); };
-    if !pl.tracks.iter().any(|t|t.id==track.id){ pl.tracks.push(track); } pl.track_count=pl.tracks.len() as u32; write_local_playlists(&state,&all)
+pub fn local_playlists(state: State<'_, AppState>) -> Vec<Playlist> {
+    read_local_playlists(&state)
+        .into_iter()
+        .map(|p| Playlist {
+            id: p.id,
+            title: p.title,
+            description: p.description,
+            cover: p.cover,
+            track_count: p.tracks.len() as u32,
+        })
+        .collect()
 }
 
 #[tauri::command]
-pub fn local_remove_from_playlist(state:State<'_,AppState>, playlist_id:String, track_id:String)->Result<(),String>{ let mut all=read_local_playlists(&state); let Some(pl)=all.iter_mut().find(|p|p.id==playlist_id)else{return Err("local playlist not found".into());}; pl.tracks.retain(|t|t.id!=track_id); pl.track_count=pl.tracks.len() as u32; write_local_playlists(&state,&all) }
+pub fn local_create_playlist(
+    state: State<'_, AppState>,
+    title: String,
+) -> Result<Playlist, String> {
+    let mut all = read_local_playlists(&state);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let id = format!("local-{nanos}");
+    let pl = LocalPlaylist {
+        id: id.clone(),
+        title: if title.trim().is_empty() {
+            "Мой плейлист".into()
+        } else {
+            title.trim().to_string()
+        },
+        description: String::new(),
+        cover: String::new(),
+        track_count: 0,
+        tracks: Vec::new(),
+    };
+    let out = Playlist {
+        id: pl.id.clone(),
+        title: pl.title.clone(),
+        description: pl.description.clone(),
+        cover: pl.cover.clone(),
+        track_count: 0,
+    };
+    all.push(pl);
+    write_local_playlists(&state, &all)?;
+    Ok(out)
+}
 
 #[tauri::command]
-pub fn local_replace_from_playlist(state:State<'_,AppState>, playlist_id:String, track_id:String, replacement:Track)->Result<(),String>{ let mut all=read_local_playlists(&state); let Some(pl)=all.iter_mut().find(|p|p.id==playlist_id)else{return Err("local playlist not found".into());}; let pos=pl.tracks.iter().position(|t|t.id==track_id); if let Some(i)=pos{ pl.tracks[i]=replacement; } else { pl.tracks.push(replacement); } pl.track_count=pl.tracks.len() as u32; write_local_playlists(&state,&all) }
+pub fn local_add_to_playlist(
+    state: State<'_, AppState>,
+    playlist_id: String,
+    track: Track,
+) -> Result<(), String> {
+    let mut all = read_local_playlists(&state);
+    let Some(pl) = all.iter_mut().find(|p| p.id == playlist_id) else {
+        return Err("Локальный плейлист не найден".into());
+    };
+    if !pl.tracks.iter().any(|t| t.id == track.id) {
+        pl.tracks.push(track);
+    }
+    pl.track_count = pl.tracks.len() as u32;
+    write_local_playlists(&state, &all)
+}
+
+#[tauri::command]
+pub fn local_remove_from_playlist(
+    state: State<'_, AppState>,
+    playlist_id: String,
+    track_id: String,
+) -> Result<(), String> {
+    let mut all = read_local_playlists(&state);
+    let Some(pl) = all.iter_mut().find(|p| p.id == playlist_id) else {
+        return Err("local playlist not found".into());
+    };
+    pl.tracks.retain(|t| t.id != track_id);
+    pl.track_count = pl.tracks.len() as u32;
+    write_local_playlists(&state, &all)
+}
+
+#[tauri::command]
+pub fn local_replace_from_playlist(
+    state: State<'_, AppState>,
+    playlist_id: String,
+    track_id: String,
+    replacement: Track,
+) -> Result<(), String> {
+    let mut all = read_local_playlists(&state);
+    let Some(pl) = all.iter_mut().find(|p| p.id == playlist_id) else {
+        return Err("local playlist not found".into());
+    };
+    let pos = pl.tracks.iter().position(|t| t.id == track_id);
+    if let Some(i) = pos {
+        pl.tracks[i] = replacement;
+    } else {
+        pl.tracks.push(replacement);
+    }
+    pl.track_count = pl.tracks.len() as u32;
+    write_local_playlists(&state, &all)
+}
 
 // ---- Listening stats (`listening_stats.json`) ----------------------------
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Default)]
-#[serde(rename_all="camelCase",default)]
-pub struct ListeningRecord { pub at:i64, pub month:String, pub artist:String, pub title:String, pub track_id:String, pub seconds:i32, pub wave:bool, #[serde(default)] pub kind:String }
+#[serde(rename_all = "camelCase", default)]
+pub struct ListeningRecord {
+    pub at: i64,
+    pub month: String,
+    pub artist: String,
+    pub title: String,
+    pub track_id: String,
+    pub seconds: i32,
+    pub wave: bool,
+    #[serde(default)]
+    pub kind: String,
+}
 
-fn listening_path(state:&AppState)->std::path::PathBuf{ state.auth_path.with_file_name("listening_stats.json") }
-fn read_listening(state:&AppState)->Vec<ListeningRecord>{ std::fs::read_to_string(listening_path(state)).ok().and_then(|r|serde_json::from_str(&r).ok()).unwrap_or_default() }
-
-#[tauri::command]
-pub fn record_listening(state:State<'_,AppState>, artist:String, title:String, track_id:String, month:String, seconds:i32, wave:bool, kind:String)->Result<(),String>{
-    let mut v=read_listening(&state); let kind2=if kind.is_empty(){"listening".into()}else{kind.clone()}; let secs=if kind2=="listening"||kind2=="listen"||kind2=="completed"||kind2=="like" { seconds.max(30) } else { seconds.max(0) }; v.push(ListeningRecord{ at:crate::state::now_unix(), month, artist, title, track_id, seconds: secs, wave, kind:kind2 }); let p=listening_path(&state); if let Some(parent)=p.parent(){let _=std::fs::create_dir_all(parent);} std::fs::write(p,serde_json::to_string(&v).map_err(|e|e.to_string())?).map_err(|e|e.to_string())
+fn listening_path(state: &AppState) -> std::path::PathBuf {
+    state.auth_path.with_file_name("listening_stats.json")
+}
+fn read_listening(state: &AppState) -> Vec<ListeningRecord> {
+    std::fs::read_to_string(listening_path(state))
+        .ok()
+        .and_then(|r| serde_json::from_str(&r).ok())
+        .unwrap_or_default()
 }
 
 #[tauri::command]
-pub fn listening_events(state:State<'_,AppState>)->Vec<ListeningRecord>{ read_listening(&state) }
+pub fn record_listening(
+    state: State<'_, AppState>,
+    artist: String,
+    title: String,
+    track_id: String,
+    month: String,
+    seconds: i32,
+    wave: bool,
+    kind: String,
+) -> Result<(), String> {
+    let mut v = read_listening(&state);
+    let kind2 = if kind.is_empty() {
+        "listening".into()
+    } else {
+        kind.clone()
+    };
+    let secs =
+        if kind2 == "listening" || kind2 == "listen" || kind2 == "completed" || kind2 == "like" {
+            seconds.max(30)
+        } else {
+            seconds.max(0)
+        };
+    v.push(ListeningRecord {
+        at: crate::state::now_unix(),
+        month,
+        artist,
+        title,
+        track_id,
+        seconds: secs,
+        wave,
+        kind: kind2,
+    });
+    let p = listening_path(&state);
+    if let Some(parent) = p.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(p, serde_json::to_string(&v).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())
+}
 
 #[tauri::command]
-pub fn listening_stats(state:State<'_,AppState>, month:String)->serde_json::Value{
-    let all=read_listening(&state); let recs:Vec<_>=all.into_iter().filter(|r|r.month==month).collect(); let total_tracks=recs.len(); let total_seconds:i64=recs.iter().map(|r|(r.seconds as i64).max(30)).sum();
-    let mut artist_counts:std::collections::HashMap<String,(i32,bool)>=std::collections::HashMap::new(); let mut track_counts:std::collections::HashMap<(String,String),i32>=std::collections::HashMap::new();
-    for r in &recs { let a=artist_counts.entry(r.artist.clone()).or_insert((0,false)); a.0+=1; a.1|=r.wave; *track_counts.entry((r.artist.clone(),r.title.clone())).or_insert(0)+=1; }
-    let mut top_artists:Vec<_>=artist_counts.iter().map(|(name,(count,wave))|serde_json::json!({"name":name,"count":count,"wave":wave})).collect(); top_artists.sort_by(|a,b|b["count"].as_i64().unwrap_or(0).cmp(&a["count"].as_i64().unwrap_or(0))); top_artists.truncate(5);
-    let mut top_tracks:Vec<_>=track_counts.iter().map(|((artist,title),count)|serde_json::json!({"artist":artist,"title":title,"count":count})).collect(); top_tracks.sort_by(|a,b|b["count"].as_i64().unwrap_or(0).cmp(&a["count"].as_i64().unwrap_or(0))); let top_track=top_tracks.first().cloned().unwrap_or(serde_json::Value::Null); 
-    let vibe=if top_artists.is_empty(){serde_json::json!({"title":"Вайб месяца в «Моей волне»","text":"Послушайте «Мою волну», чтобы собрать статистику."})}else{ let a=&top_artists[0]; serde_json::json!({"title":"Вайб месяца в «Моей волне»","text":format!("{} возвращается чаще всего; ваш месяц построен вокруг этого артиста.",a["name"].as_str().unwrap_or("")),"artist":a["name"],"waveCount":recs.iter().filter(|r|r.wave).count()}) };
+pub fn listening_events(state: State<'_, AppState>) -> Vec<ListeningRecord> {
+    read_listening(&state)
+}
+
+#[tauri::command]
+pub fn listening_stats(state: State<'_, AppState>, month: String) -> serde_json::Value {
+    let all = read_listening(&state);
+    let recs: Vec<_> = all.into_iter().filter(|r| r.month == month).collect();
+    let total_tracks = recs.len();
+    let total_seconds: i64 = recs.iter().map(|r| (r.seconds as i64).max(30)).sum();
+    let mut artist_counts: std::collections::HashMap<String, (i32, bool)> =
+        std::collections::HashMap::new();
+    let mut track_counts: std::collections::HashMap<(String, String), i32> =
+        std::collections::HashMap::new();
+    for r in &recs {
+        let a = artist_counts.entry(r.artist.clone()).or_insert((0, false));
+        a.0 += 1;
+        a.1 |= r.wave;
+        *track_counts
+            .entry((r.artist.clone(), r.title.clone()))
+            .or_insert(0) += 1;
+    }
+    let mut top_artists: Vec<_> = artist_counts
+        .iter()
+        .map(|(name, (count, wave))| serde_json::json!({"name":name,"count":count,"wave":wave}))
+        .collect();
+    top_artists.sort_by(|a, b| {
+        b["count"]
+            .as_i64()
+            .unwrap_or(0)
+            .cmp(&a["count"].as_i64().unwrap_or(0))
+    });
+    top_artists.truncate(5);
+    let mut top_tracks:Vec<_>=track_counts.iter().map(|((artist,title),count)|serde_json::json!({"artist":artist,"title":title,"count":count})).collect();
+    top_tracks.sort_by(|a, b| {
+        b["count"]
+            .as_i64()
+            .unwrap_or(0)
+            .cmp(&a["count"].as_i64().unwrap_or(0))
+    });
+    let top_track = top_tracks
+        .first()
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    let vibe = if top_artists.is_empty() {
+        serde_json::json!({"title":"Вайб месяца в «Моей волне»","text":"Послушайте «Мою волну», чтобы собрать статистику."})
+    } else {
+        let a = &top_artists[0];
+        serde_json::json!({"title":"Вайб месяца в «Моей волне»","text":format!("{} возвращается чаще всего; ваш месяц построен вокруг этого артиста.",a["name"].as_str().unwrap_or("")),"artist":a["name"],"waveCount":recs.iter().filter(|r|r.wave).count()})
+    };
     serde_json::json!({ "month":month, "totalTracks":total_tracks, "totalSeconds":total_seconds, "totalMinutes":total_seconds/60, "topTrack":top_track, "topArtists":top_artists, "vibe":vibe })
 }
 
 #[tauri::command]
-pub fn get_volume_state(state: State<'_, AppState>) -> serde_json::Value { let c=state.snapshot_config(); serde_json::json!({"volume": null,"lastVolume": if c.last_volume>0.0 {c.last_volume}else{0.75},"isMuted":c.is_muted}) }
+pub fn get_volume_state(state: State<'_, AppState>) -> serde_json::Value {
+    let c = state.snapshot_config();
+    serde_json::json!({"volume": null,"lastVolume": if c.last_volume>0.0 {c.last_volume}else{0.75},"isMuted":c.is_muted})
+}
 #[tauri::command]
-pub fn set_volume_state(state: State<'_, AppState>, last_volume: f64, is_muted: bool)->Result<(),String>{ let mut cfg=state.snapshot_config(); if last_volume>0.0{cfg.last_volume=last_volume.clamp(0.0,1.0);} cfg.is_muted=is_muted; state.save_config(&cfg)?; *state.config.lock().unwrap()=cfg; Ok(()) }
+pub fn set_volume_state(
+    state: State<'_, AppState>,
+    last_volume: f64,
+    is_muted: bool,
+) -> Result<(), String> {
+    let mut cfg = state.snapshot_config();
+    if last_volume > 0.0 {
+        cfg.last_volume = last_volume.clamp(0.0, 1.0);
+    }
+    cfg.is_muted = is_muted;
+    state.save_config(&cfg)?;
+    *state.config.lock().unwrap() = cfg;
+    Ok(())
+}
 
 // ---- Playlist Doctor helpers (no YouTube API; local + replacement checks via `yt-dlp`) ----
 
 #[tauri::command]
-pub async fn check_track(state:State<'_,AppState>, track_id:String, artist:String, title:String)->Result<bool,String>{
-    if let Some(rest)=track_id.strip_prefix("spotify::") { let mut p=rest.splitn(2,"::"); let a=p.next().unwrap_or(&artist); let t=p.next().unwrap_or(&title); return Ok(check_track_available_inner(&state,a,t).await); }
-    if track_id.starts_with("spotify::"){ return Ok(check_track_available_inner(&state,&artist,&title).await); }
-    if track_id.chars().all(|c|c.is_ascii_alphanumeric()||c=='-'||c=='_') && track_id.len()<=20 { return Ok(crate::ytdlp::check_youtube_id(&state,&track_id).await); }
-    Ok(check_track_available_inner(&state,&artist,&title).await)
+pub async fn check_track(
+    state: State<'_, AppState>,
+    track_id: String,
+    artist: String,
+    title: String,
+) -> Result<bool, String> {
+    if let Some(rest) = track_id.strip_prefix("spotify::") {
+        let mut p = rest.splitn(2, "::");
+        let a = p.next().unwrap_or(&artist);
+        let t = p.next().unwrap_or(&title);
+        return Ok(check_track_available_inner(&state, a, t).await);
+    }
+    if track_id.starts_with("spotify::") {
+        return Ok(check_track_available_inner(&state, &artist, &title).await);
+    }
+    if track_id
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        && track_id.len() <= 20
+    {
+        return Ok(crate::ytdlp::check_youtube_id(&state, &track_id).await);
+    }
+    Ok(check_track_available_inner(&state, &artist, &title).await)
 }
-async fn check_track_available_inner(state:&AppState,artist:&str,title:&str)->bool{ let q=format!("{artist} - {title}"); match crate::ytdlp::find_youtube_video_id(state,&format!("check::{artist}::{title}"),&q).await { Ok(id)=> crate::ytdlp::check_youtube_id(state,&id).await, Err(_)=>false } }
+async fn check_track_available_inner(state: &AppState, artist: &str, title: &str) -> bool {
+    let q = format!("{artist} - {title}");
+    match crate::ytdlp::find_youtube_video_id(state, &format!("check::{artist}::{title}"), &q).await
+    {
+        Ok(id) => crate::ytdlp::check_youtube_id(state, &id).await,
+        Err(_) => false,
+    }
+}
 
 #[tauri::command]
-pub async fn find_replacement(state:State<'_,AppState>, track_id:String, artist:String, title:String)->Result<Track,String>{
-    let _=track_id; let clean=crate::ytdlp::clean_track_title(&title); let query=format!("{artist} - {clean} audio"); let cache_key=format!("{artist}::{clean}"); let id=crate::ytdlp::find_youtube_video_id(&state,&cache_key,&query).await?; Ok(Track{ id, title:clean, artist, album:String::new(), cover:String::new(), duration:0, playlist_item_id:None })
+pub async fn find_replacement(
+    state: State<'_, AppState>,
+    track_id: String,
+    artist: String,
+    title: String,
+) -> Result<Track, String> {
+    let _ = track_id;
+    let clean = crate::ytdlp::clean_track_title(&title);
+    let query = format!("{artist} - {clean} audio");
+    let cache_key = format!("{artist}::{clean}");
+    let id = crate::ytdlp::find_youtube_video_id(&state, &cache_key, &query).await?;
+    Ok(Track {
+        id,
+        title: clean,
+        artist,
+        album: String::new(),
+        cover: String::new(),
+        duration: 0,
+        playlist_item_id: None,
+    })
 }
 
 /// On playback error from a cached stream link: delete `stream_cache.json` entry + refetch fresh.
@@ -551,7 +910,8 @@ async fn fetch_cover_bytes(state: &AppState, url: Url) -> Result<Vec<u8>, String
 }
 
 #[tauri::command]
-pub async fn get_palette(state: State<'_, AppState>, url: String) -> Result<Vec<[u8; 3]>, String> {    let parsed = Url::parse(&url).map_err(|_| "Некорректная ссылка на обложку.".to_string())?;
+pub async fn get_palette(state: State<'_, AppState>, url: String) -> Result<Vec<[u8; 3]>, String> {
+    let parsed = Url::parse(&url).map_err(|_| "Некорректная ссылка на обложку.".to_string())?;
     if !allowed_image_host(&parsed) {
         return Err("Недопустимый домен обложки.".into());
     }
@@ -594,16 +954,21 @@ pub async fn get_palette(state: State<'_, AppState>, url: String) -> Result<Vec<
         }
         let saturation = if max > 0.0 { (max - min) / max } else { 0.0 };
         let weight = 0.02 + saturation.powf(0.7) * max;
-        let entry = buckets.entry((r / 32, g / 32, b / 32)).or_insert((0.0, 0.0, 0.0, 0.0));
+        let entry = buckets
+            .entry((r / 32, g / 32, b / 32))
+            .or_insert((0.0, 0.0, 0.0, 0.0));
         entry.0 += weight;
         entry.1 += r as f32 * weight;
         entry.2 += g as f32 * weight;
         entry.3 += b as f32 * weight;
     }
 
-    let mut ranked: Vec<((u8, u8, u8), (f32, f32, f32, f32))> =
-        buckets.into_iter().collect();
-    ranked.sort_by(|a, b| b.1 .0.partial_cmp(&a.1 .0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut ranked: Vec<((u8, u8, u8), (f32, f32, f32, f32))> = buckets.into_iter().collect();
+    ranked.sort_by(|a, b| {
+        b.1 .0
+            .partial_cmp(&a.1 .0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
 
     let mut palette: Vec<[u8; 3]> = Vec::new();
     for (_, (weight, rs, gs, bs)) in ranked {
@@ -615,7 +980,10 @@ pub async fn get_palette(state: State<'_, AppState>, url: String) -> Result<Vec<
             (gs / weight).round().clamp(0.0, 255.0) as u8,
             (bs / weight).round().clamp(0.0, 255.0) as u8,
         ]);
-        if palette.iter().all(|existing| distance(existing, &color) > 58.0) {
+        if palette
+            .iter()
+            .all(|existing| distance(existing, &color) > 58.0)
+        {
             palette.push(color);
         }
         if palette.len() >= 3 {
@@ -645,12 +1013,18 @@ pub fn spotify_status(state: State<'_, AppState>) -> serde_json::Value {
 }
 
 #[tauri::command]
-pub async fn spotify_library(state: State<'_, AppState>) -> Result<Vec<Playlist>, String> { crate::spotify::playlists(&state).await }
+pub async fn spotify_library(state: State<'_, AppState>) -> Result<Vec<Playlist>, String> {
+    crate::spotify::playlists(&state).await
+}
 
 #[tauri::command]
-pub async fn spotify_playlist(app: AppHandle, state: State<'_, AppState>, playlist_id: String) -> Result<Vec<Track>, String> { crate::spotify::playlist_tracks(&state, &playlist_id, Some(&app)).await }
-
-
+pub async fn spotify_playlist(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    playlist_id: String,
+) -> Result<Vec<Track>, String> {
+    crate::spotify::playlist_tracks(&state, &playlist_id, Some(&app)).await
+}
 
 // ---- Spotify -> YouTube sync (Task 4) ----
 #[tauri::command]
@@ -659,15 +1033,25 @@ pub fn sync_list(state: State<'_, AppState>) -> Vec<crate::sync::SyncLink> {
 }
 
 #[tauri::command]
-pub fn sync_upsert(state: State<'_, AppState>, link: crate::sync::SyncLink) -> Result<Vec<crate::sync::SyncLink>, String> {
+pub fn sync_upsert(
+    state: State<'_, AppState>,
+    link: crate::sync::SyncLink,
+) -> Result<Vec<crate::sync::SyncLink>, String> {
     let mut links = crate::sync::read_links(&state);
-    if let Some(existing) = links.iter_mut().find(|l| l.id == link.id) { *existing = link; } else { links.push(link); }
+    if let Some(existing) = links.iter_mut().find(|l| l.id == link.id) {
+        *existing = link;
+    } else {
+        links.push(link);
+    }
     crate::sync::write_links(&state, &links)?;
     Ok(links)
 }
 
 #[tauri::command]
-pub fn sync_remove(state: State<'_, AppState>, id: String) -> Result<Vec<crate::sync::SyncLink>, String> {
+pub fn sync_remove(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Vec<crate::sync::SyncLink>, String> {
     let mut links = crate::sync::read_links(&state);
     links.retain(|l| l.id != id);
     crate::sync::write_links(&state, &links)?;
@@ -681,75 +1065,172 @@ pub async fn sync_now(app: AppHandle, id: String) -> Result<usize, String> {
 
 // Re-auth with write scope (`https://www.googleapis.com/auth/youtube`).
 #[tauri::command]
-pub async fn google_refresh_permissions(state: State<'_, AppState>) -> Result<crate::state::AuthStatus, String> {
+pub async fn google_refresh_permissions(
+    state: State<'_, AppState>,
+) -> Result<crate::state::AuthStatus, String> {
     auth::login(&state).await
 }
 
 #[tauri::command]
-pub async fn create_playlist(state: State<'_, AppState>, title: String, description: Option<String>, privacy: String) -> Result<Playlist, String> {
+pub async fn create_playlist(
+    state: State<'_, AppState>,
+    title: String,
+    description: Option<String>,
+    privacy: String,
+) -> Result<Playlist, String> {
     youtube::create_playlist(&state, title, description, privacy).await
 }
 
 #[tauri::command]
-pub async fn add_to_playlist(state: State<'_, AppState>, playlist_id: String, video_id: String) -> Result<Option<String>, String> {
+pub async fn add_to_playlist(
+    state: State<'_, AppState>,
+    playlist_id: String,
+    video_id: String,
+) -> Result<Option<String>, String> {
     youtube::add_to_playlist(&state, &playlist_id, &video_id).await
 }
 
 #[tauri::command]
-pub async fn remove_from_playlist(state: State<'_, AppState>, playlist_id: String, playlist_item_id: String) -> Result<(), String> {
+pub async fn remove_from_playlist(
+    state: State<'_, AppState>,
+    playlist_id: String,
+    playlist_item_id: String,
+) -> Result<(), String> {
     youtube::remove_from_playlist(&state, &playlist_id, &playlist_item_id).await
 }
 
 #[tauri::command]
-pub async fn find_youtube_video_id(state: State<'_, AppState>, query: String) -> Result<String, String> {
+pub async fn find_youtube_video_id(
+    state: State<'_, AppState>,
+    query: String,
+) -> Result<String, String> {
     youtube::find_youtube_video_id(&state, &query).await
 }
 
 #[tauri::command]
-pub fn spotify_refresh_playlist(state: State<'_, AppState>, id: String) { crate::spotify::refresh_playlist_cache(&state, &id); }
+pub fn spotify_refresh_playlist(state: State<'_, AppState>, id: String) {
+    crate::spotify::refresh_playlist_cache(&state, &id);
+}
 #[tauri::command]
-pub fn spotify_redirect_uri() -> String { crate::spotify::SPOTIFY_REDIRECT.to_string() }
+pub fn spotify_redirect_uri() -> String {
+    crate::spotify::SPOTIFY_REDIRECT.to_string()
+}
 
 #[tauri::command]
-pub async fn spotify_login(state: State<'_, AppState>, client_id: String, client_secret: String) -> Result<(), String> { crate::spotify::login(&state, client_id, client_secret).await }
+pub async fn spotify_login(
+    state: State<'_, AppState>,
+    client_id: String,
+    client_secret: String,
+) -> Result<(), String> {
+    crate::spotify::login(&state, client_id, client_secret).await
+}
 
 #[tauri::command]
-pub async fn spotify_logout(state: State<'_, AppState>) -> Result<(), String> { crate::spotify::logout(&state).await }
+pub async fn spotify_logout(state: State<'_, AppState>) -> Result<(), String> {
+    crate::spotify::logout(&state).await
+}
 #[tauri::command]
-pub fn get_supabase_config(state: State<'_, AppState>) -> serde_json::Value { let cfg=state.snapshot_config(); serde_json::json!({ "supabaseUrl": cfg.supabase_url, "supabaseAnonKey": cfg.supabase_anon_key }) }
+pub fn get_supabase_config(state: State<'_, AppState>) -> serde_json::Value {
+    let cfg = state.snapshot_config();
+    serde_json::json!({ "supabaseUrl": cfg.supabase_url, "supabaseAnonKey": cfg.supabase_anon_key })
+}
 
 #[tauri::command]
-pub fn set_supabase_config(state: State<'_, AppState>, supabase_url: Option<String>, supabase_anon_key: Option<String>) -> Result<(), String> { let mut cfg=state.snapshot_config(); cfg.supabase_url=supabase_url.filter(|s|!s.trim().is_empty()); cfg.supabase_anon_key=supabase_anon_key.filter(|s|!s.trim().is_empty()); state.save_config(&cfg) }
+pub fn set_supabase_config(
+    state: State<'_, AppState>,
+    supabase_url: Option<String>,
+    supabase_anon_key: Option<String>,
+) -> Result<(), String> {
+    let mut cfg = state.snapshot_config();
+    cfg.supabase_url = supabase_url.filter(|s| !s.trim().is_empty());
+    cfg.supabase_anon_key = supabase_anon_key.filter(|s| !s.trim().is_empty());
+    state.save_config(&cfg)
+}
 #[tauri::command]
-pub async fn check_update(state: State<'_, AppState>) -> Result<crate::updater::UpdateInfo, String> { crate::updater::check_update(&state.http).await }
+pub async fn check_update(
+    state: State<'_, AppState>,
+) -> Result<crate::updater::UpdateInfo, String> {
+    crate::updater::check_update(&state.http).await
+}
 
 #[tauri::command]
-pub async fn install_update(app: AppHandle, state: State<'_, AppState>, download_url: String) -> Result<(), String> { crate::updater::install_update(&app, &state.http, &download_url).await }
+pub async fn install_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    download_url: String,
+) -> Result<(), String> {
+    crate::updater::install_update(&app, &state.http, &download_url).await
+}
 
 #[tauri::command]
 pub async fn get_lyrics(artist: String, title: String) -> Result<serde_json::Value, String> {
-    let artist_c = clean_query(&artist); let title_c = clean_query(&title);
-    let client = reqwest::Client::builder().user_agent("AuroraMusic/0.1").build().map_err(|e| e.to_string())?;
-    let url = format!("https://lrclib.net/api/get?artist_name={}&track_name={}", urlencoding(&artist_c), urlencoding(&title_c));
-    if let Ok(res) = client.get(&url).send().await { if res.status().is_success() { if let Ok(j)=res.json::<serde_json::Value>().await { return Ok(j); } } }
+    let artist_c = clean_query(&artist);
+    let title_c = clean_query(&title);
+    let client = reqwest::Client::builder()
+        .user_agent("AuroraMusic/0.1")
+        .build()
+        .map_err(|e| e.to_string())?;
+    let url = format!(
+        "https://lrclib.net/api/get?artist_name={}&track_name={}",
+        urlencoding(&artist_c),
+        urlencoding(&title_c)
+    );
+    if let Ok(res) = client.get(&url).send().await {
+        if res.status().is_success() {
+            if let Ok(j) = res.json::<serde_json::Value>().await {
+                return Ok(j);
+            }
+        }
+    }
     let q = format!("{} {}", artist_c, title_c);
     let url2 = format!("https://lrclib.net/api/search?q={}", urlencoding(&q));
-    if let Ok(res) = client.get(&url2).send().await { if let Ok(arr)=res.json::<Vec<serde_json::Value>>().await { if let Some(first)=arr.into_iter().next() { return Ok(first); } } }
+    if let Ok(res) = client.get(&url2).send().await {
+        if let Ok(arr) = res.json::<Vec<serde_json::Value>>().await {
+            if let Some(first) = arr.into_iter().next() {
+                return Ok(first);
+            }
+        }
+    }
     Ok(serde_json::json!({ "syncedLyrics": null, "plainLyrics": null }))
 }
 
 fn clean_query(s: &str) -> String {
     let mut out = s.to_string();
-    for marker in ["(official video)","(official music video)","[official video]","[lyrics]","(lyrics)","[audio]","(audio)","official video","official music video","(feat.","(ft.","[feat.","[ft."] {
-        let lower = out.to_lowercase(); if let Some(pos) = lower.find(marker) { out.truncate(pos); }
+    for marker in [
+        "(official video)",
+        "(official music video)",
+        "[official video]",
+        "[lyrics]",
+        "(lyrics)",
+        "[audio]",
+        "(audio)",
+        "official video",
+        "official music video",
+        "(feat.",
+        "(ft.",
+        "[feat.",
+        "[ft.",
+    ] {
+        let lower = out.to_lowercase();
+        if let Some(pos) = lower.find(marker) {
+            out.truncate(pos);
+        }
     }
     out.trim().to_string()
 }
-fn urlencoding(s: &str) -> String { url::form_urlencoded::byte_serialize(s.as_bytes()).collect() }
+fn urlencoding(s: &str) -> String {
+    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}
 
 #[tauri::command]
-pub async fn new_releases(state: tauri::State<'_, AppState>, kind: String) -> Result<Vec<serde_json::Value>, String> {
-    let client = reqwest::Client::builder().user_agent("AuroraMusic/0.1").build().map_err(|e| e.to_string())?;
+pub async fn new_releases(
+    state: tauri::State<'_, AppState>,
+    kind: String,
+) -> Result<Vec<serde_json::Value>, String> {
+    let client = reqwest::Client::builder()
+        .user_agent("AuroraMusic/0.1")
+        .build()
+        .map_err(|e| e.to_string())?;
     let mut out: Vec<serde_json::Value> = Vec::new();
 
     // Spotify new-releases when OAuth connected
@@ -757,8 +1238,21 @@ pub async fn new_releases(state: tauri::State<'_, AppState>, kind: String) -> Re
         if let Ok(json) = crate::spotify::spotify_browse_new_releases(&state).await {
             if let Some(items) = json.pointer("/albums/items").and_then(|a| a.as_array()) {
                 for a in items {
-                    let cover = a["images"].as_array().and_then(|i| i.first()).and_then(|i| i["url"].as_str()).unwrap_or_default().to_string();
-                    let artist = a["artists"].as_array().map(|x| x.iter().filter_map(|y| y["name"].as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+                    let cover = a["images"]
+                        .as_array()
+                        .and_then(|i| i.first())
+                        .and_then(|i| i["url"].as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    let artist = a["artists"]
+                        .as_array()
+                        .map(|x| {
+                            x.iter()
+                                .filter_map(|y| y["name"].as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        })
+                        .unwrap_or_default();
                     out.push(serde_json::json!({ "kind":"album","source":"spotify","id":a["id"].as_str().unwrap_or_default(),"title":a["name"].as_str().unwrap_or_default(),"artist":artist,"cover":cover,"albumType":a["album_type"].as_str().unwrap_or("album") }));
                 }
             }
@@ -766,22 +1260,37 @@ pub async fn new_releases(state: tauri::State<'_, AppState>, kind: String) -> Re
     }
 
     // Deezer always (no keys)
-    if let Ok(res) = client.get("https://api.deezer.com/editorial/0/releases").send().await {
+    if let Ok(res) = client
+        .get("https://api.deezer.com/editorial/0/releases")
+        .send()
+        .await
+    {
         if let Ok(j) = res.json::<serde_json::Value>().await {
             if let Some(items) = j["data"].as_array() {
                 for a in items {
-                    let cover = a["cover_medium"].as_str().or_else(|| a["cover"].as_str()).unwrap_or_default().to_string();
+                    let cover = a["cover_medium"]
+                        .as_str()
+                        .or_else(|| a["cover"].as_str())
+                        .unwrap_or_default()
+                        .to_string();
                     let id = a["id"].to_string();
                     out.push(serde_json::json!({ "kind":"album","source":"deezer","id":id,"title":a["title"].as_str().unwrap_or_default(),"artist":a["artist"]["name"].as_str().unwrap_or_default(),"cover":cover,"albumType":a["record_type"].as_str().unwrap_or("album") }));
                 }
             }
         }
     }
-    if let Ok(res) = client.get("https://api.deezer.com/chart/0/tracks").send().await {
+    if let Ok(res) = client
+        .get("https://api.deezer.com/chart/0/tracks")
+        .send()
+        .await
+    {
         if let Ok(j) = res.json::<serde_json::Value>().await {
             if let Some(items) = j["data"].as_array() {
                 for t in items {
-                    let cover = t["album"]["cover_medium"].as_str().unwrap_or_default().to_string();
+                    let cover = t["album"]["cover_medium"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
                     let id = t["id"].to_string();
                     out.push(serde_json::json!({ "kind":"track","source":"deezer","id":id,"title":t["title"].as_str().unwrap_or_default(),"artist":t["artist"]["name"].as_str().unwrap_or_default(),"cover":cover,"albumType":"single" }));
                 }
@@ -790,7 +1299,16 @@ pub async fn new_releases(state: tauri::State<'_, AppState>, kind: String) -> Re
     }
 
     let k = kind.to_lowercase();
-    if k.contains("single") { out.retain(|x| x["kind"].as_str() == Some("track") || x["albumType"].as_str().map(|s| s == "single").unwrap_or(false)); }
-    else if k.contains("album") { out.retain(|x| x["kind"].as_str() == Some("album")); }
+    if k.contains("single") {
+        out.retain(|x| {
+            x["kind"].as_str() == Some("track")
+                || x["albumType"]
+                    .as_str()
+                    .map(|s| s == "single")
+                    .unwrap_or(false)
+        });
+    } else if k.contains("album") {
+        out.retain(|x| x["kind"].as_str() == Some("album"));
+    }
     Ok(out)
 }

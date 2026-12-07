@@ -1,6 +1,6 @@
 import { motion } from "framer-motion";
 import { Disc3 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   BarChart3,
   Heart,
@@ -49,7 +49,18 @@ export function Sidebar({
 }: SidebarProps) {
   const { platform, setPlatform, spotifyLibrary } = useLibrary();
   const [creating, setCreating] = useState(false);
+  const [playlistCounts, setPlaylistCounts] = useState<Record<string, { count: number; hiddenCount: number }>>({});
   const shownPlaylists = platform === "spotify" ? spotifyLibrary : playlists;
+
+  useEffect(() => {
+    const onCount = (event: Event) => {
+      const detail = (event as CustomEvent<{ playlistId: string; count: number; hiddenCount: number }>).detail;
+      if (!detail?.playlistId) return;
+      setPlaylistCounts((prev) => ({ ...prev, [detail.playlistId]: { count: detail.count, hiddenCount: detail.hiddenCount } }));
+    };
+    window.addEventListener("aurora:playlist-count", onCount);
+    return () => window.removeEventListener("aurora:playlist-count", onCount);
+  }, []);
 
   return (
     <aside className="liquid-glass-soft flex h-full w-[248px] shrink-0 flex-col rounded-[22px] px-3 pb-3 pt-1">
@@ -119,6 +130,9 @@ export function Sidebar({
         )}
         {shownPlaylists.map((playlist) => {
           const active = view.type === "playlist" && view.id === playlist.id;
+          const knownCount = playlistCounts[playlist.id];
+          const count = knownCount?.count ?? playlist.trackCount;
+          const hiddenCount = knownCount?.hiddenCount ?? 0;
           return (
             <button
               key={playlist.id}
@@ -145,8 +159,11 @@ export function Sidebar({
                 >
                   {playlist.title}
                 </div>
-                <div className="mt-0.5 truncate text-[10.5px] text-white/32">
-                  {playlist.trackCount > 0 ? `${playlist.trackCount} треков` : "Плейлист"}
+                <div
+                  className="mt-0.5 truncate text-[10.5px] text-white/32"
+                  title={hiddenCount > 0 ? `${hiddenCount} скрытых / недоступных элементов · доступно ${count}` : `${count} доступных треков`}
+                >
+                  {count > 0 ? `${count} треков` : "Плейлист"}
                 </div>
               </div>
             </button>

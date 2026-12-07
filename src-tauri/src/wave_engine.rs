@@ -108,24 +108,42 @@ fn load_history(state: &AppState) -> WaveHistory {
 
 fn save_history(state: &AppState, history: &WaveHistory) {
     let path = history_path(state);
-    if let Some(parent) = path.parent() { let _ = fs::create_dir_all(parent); }
-    if let Ok(json) = serde_json::to_string(history) { let _ = fs::write(path, json); }
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string(history) {
+        let _ = fs::write(path, json);
+    }
 }
 
 fn push_history(state: &AppState, artist: &str, title: &str) {
     let artist = artist.trim();
     let title = title.trim();
-    if artist.is_empty() || title.is_empty() { return; }
+    if artist.is_empty() || title.is_empty() {
+        return;
+    }
     let key = norm_key(artist, title);
     let mut history = load_history(state);
-    history.tracks.retain(|t| norm_key(&t.artist, &t.title) != key);
-    history.tracks.insert(0, WaveTrackRef { artist: artist.to_string(), title: title.to_string() });
+    history
+        .tracks
+        .retain(|t| norm_key(&t.artist, &t.title) != key);
+    history.tracks.insert(
+        0,
+        WaveTrackRef {
+            artist: artist.to_string(),
+            title: title.to_string(),
+        },
+    );
     history.tracks.truncate(MAX_WAVE_HISTORY);
     save_history(state, &history);
 }
 
 fn history_keys(history: &WaveHistory) -> HashSet<String> {
-    history.tracks.iter().map(|t| norm_key(&t.artist, &t.title)).collect()
+    history
+        .tracks
+        .iter()
+        .map(|t| norm_key(&t.artist, &t.title))
+        .collect()
 }
 
 // ---- Candidate ----------------------------------------------------------
@@ -143,20 +161,42 @@ struct Candidate {
     genre: String,
     rank: i64,
     source: String, // deezer | itunes | spotify | history
+    kind: String,   // default mix bucket: favorite | related | known | mixed
 }
 
 impl Candidate {
-    fn key(&self) -> String { norm_key(&self.artist, &self.title) }
+    fn key(&self) -> String {
+        norm_key(&self.artist, &self.title)
+    }
 }
 
 /// Hard junk / karaoke / tribute / slowed / live filter applied BEFORE YouTube search.
 pub const BLACKLISTED_WORDS: &[&str] = &[
-    "karaoke", "charttraxx", "prosource", "in the style of", "tribute", "cover", "made famous by",
-    "backing track", "ringtone", "slowed", "reverb", "nightcore", "sped up", "speed up", "8d",
-    "acapella", "live", "reaction", "remix", "mashup",
+    "karaoke",
+    "charttraxx",
+    "prosource",
+    "in the style of",
+    "tribute",
+    "cover",
+    "made famous by",
+    "backing track",
+    "ringtone",
+    "slowed",
+    "reverb",
+    "nightcore",
+    "sped up",
+    "speed up",
+    "8d",
+    "acapella",
+    "live",
+    "reaction",
+    "remix",
+    "mashup",
 ];
 
-fn is_word_boundary(c: char) -> bool { c.is_alphanumeric() || c == '_' }
+fn is_word_boundary(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
 
 fn contains_word(haystack: &str, word: &str) -> bool {
     let hay = haystack.to_lowercase();
@@ -165,11 +205,23 @@ fn contains_word(haystack: &str, word: &str) -> bool {
     while let Some(pos) = hay[offset..].find(&needle) {
         let abs = offset + pos;
         let end = abs + needle.len();
-        let before_ok = hay[..abs].chars().last().map(|c| !is_word_boundary(c)).unwrap_or(true);
-        let after_ok = hay[end..].chars().next().map(|c| !is_word_boundary(c)).unwrap_or(true);
-        if before_ok && after_ok { return true; }
+        let before_ok = hay[..abs]
+            .chars()
+            .last()
+            .map(|c| !is_word_boundary(c))
+            .unwrap_or(true);
+        let after_ok = hay[end..]
+            .chars()
+            .next()
+            .map(|c| !is_word_boundary(c))
+            .unwrap_or(true);
+        if before_ok && after_ok {
+            return true;
+        }
         offset = end.max(offset + 1);
-        if offset >= hay.len() { break; }
+        if offset >= hay.len() {
+            break;
+        }
     }
     false
 }
@@ -177,11 +229,17 @@ fn contains_word(haystack: &str, word: &str) -> bool {
 pub fn is_blacklisted_candidate(artist: &str, title: &str, language_filter: &str) -> bool {
     let hay = format!("{artist} {title}").to_lowercase();
     if BLACKLISTED_WORDS.iter().any(|w| {
-        if w.contains(' ') { hay.contains(w) } else { contains_word(&hay, w) }
+        if w.contains(' ') {
+            hay.contains(w)
+        } else {
+            contains_word(&hay, w)
+        }
     }) {
         return true;
     }
-    if contains_word(&hay, "instrumental") && language_filter != "Без слов" { return true; }
+    if contains_word(&hay, "instrumental") && language_filter != "Без слов" {
+        return true;
+    }
     false
 }
 
@@ -192,21 +250,102 @@ fn strip_title_junk(title: &str) -> String {
 /// Главный исполнитель для ключа/дедупликации (фиты не создают дубли).
 fn primary_artist_name(artist: &str) -> String {
     let mut a = artist.trim().to_string();
-    for sep in [",", "&", " feat.", " ft.", " Feat.", " Ft.", " / ", " x ", " X ", ";", "×"] {
-        if let Some(pos) = a.find(sep) { a.truncate(pos); }
+    for sep in [
+        ",", "&", " feat.", " ft.", " Feat.", " Ft.", " / ", " x ", " X ", ";", "×",
+    ] {
+        if let Some(pos) = a.find(sep) {
+            a.truncate(pos);
+        }
     }
-    a.replace(" - topic", "").replace(" vevo", "").trim().to_string()
+    a.replace(" - topic", "")
+        .replace(" vevo", "")
+        .trim()
+        .to_string()
 }
 
 fn norm_key(artist: &str, title: &str) -> String {
-    format!("{}::{}", primary_artist_name(artist).to_lowercase(), strip_title_junk(title))
+    format!(
+        "{}::{}",
+        primary_artist_name(artist).to_lowercase(),
+        strip_title_junk(title)
+    )
 }
 
-fn artist_key(artist: &str) -> String { primary_artist_name(artist).to_lowercase() }
+fn artist_key(artist: &str) -> String {
+    primary_artist_name(artist).to_lowercase()
+}
 
-fn cyrillic(s: &str) -> bool { s.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c)) }
+fn artist_name_key(artist: &str) -> String {
+    let mut a = artist.trim().to_lowercase();
+    for noise in [" - topic", " vevo", " official", " - official"] {
+        if a.ends_with(noise) {
+            let keep = a.len() - noise.len();
+            a.truncate(keep);
+        }
+    }
+    a.split_whitespace().collect::<Vec<_>>().join(" ")
+}
 
-fn sanitize_id_part(s: &str) -> String { s.replace("::", ":").trim().to_string() }
+fn artist_names(artist: &str) -> Vec<String> {
+    let mut s = artist.trim().to_lowercase();
+    s = s
+        .replace(',', "\n")
+        .replace('&', "\n")
+        .replace(';', "\n")
+        .replace('×', "\n");
+    for marker in [" feat.", " feat ", " ft.", " ft ", " x ", " + ", " and "] {
+        s = s.replace(marker, "\n");
+    }
+    if s.starts_with("feat.") {
+        s = s.replacen("feat.", "", 1);
+    }
+    if s.starts_with("feat ") {
+        s = s.replacen("feat ", "", 1);
+    }
+    if s.starts_with("ft.") {
+        s = s.replacen("ft.", "", 1);
+    }
+    if s.starts_with("ft ") {
+        s = s.replacen("ft ", "", 1);
+    }
+    s.split('\n')
+        .map(artist_name_key)
+        .filter(|x| !x.is_empty())
+        .collect()
+}
+
+fn artist_name_matches(actual: &str, wanted: &str) -> bool {
+    let wanted = artist_name_key(wanted);
+    if wanted.is_empty() {
+        return false;
+    }
+    if artist_name_key(actual) == wanted || artist_key(actual) == wanted {
+        return true;
+    }
+    artist_names(actual).iter().any(|name| name == &wanted)
+}
+
+fn track_has_artist(artist: &str, title: &str, disliked_keys: &HashSet<String>) -> bool {
+    let _ = title;
+    let mut names = artist_names(artist);
+    let primary = artist_key(artist);
+    if !primary.is_empty() {
+        names.push(primary);
+    }
+    let name = artist_name_key(artist);
+    if !name.is_empty() {
+        names.push(name);
+    }
+    names.iter().any(|n| disliked_keys.contains(n))
+}
+
+fn cyrillic(s: &str) -> bool {
+    s.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c))
+}
+
+fn sanitize_id_part(s: &str) -> String {
+    s.replace("::", ":").trim().to_string()
+}
 
 // ---- Persistence --------------------------------------------------------
 
@@ -214,18 +353,89 @@ fn profile_path(state: &AppState) -> std::path::PathBuf {
     state.auth_path.with_file_name("wave_profile.json")
 }
 
+fn feedback_path(state: &AppState, file: &str) -> std::path::PathBuf {
+    state.auth_path.with_file_name(file)
+}
+
+fn read_feedback_file(path: &std::path::Path) -> Vec<WaveTrackRef> {
+    let Some(json) = fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+    else {
+        return Vec::new();
+    };
+    let items = json
+        .as_array()
+        .or_else(|| json["tracks"].as_array())
+        .or_else(|| json["liked"].as_array())
+        .or_else(|| json["disliked"].as_array());
+    let Some(items) = items else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|x| {
+            let artist = x["artist"].as_str().unwrap_or_default().trim().to_string();
+            let title = x["title"]
+                .as_str()
+                .or_else(|| x["name"].as_str())
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if artist.is_empty() || title.is_empty() {
+                None
+            } else {
+                Some(WaveTrackRef { artist, title })
+            }
+        })
+        .collect()
+}
+
+fn write_feedback_file(path: &std::path::Path, tracks: &[WaveTrackRef]) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(tracks) {
+        let _ = fs::write(path, json);
+    }
+}
+
+fn sync_feedback_files(state: &AppState, profile: &WaveProfile) {
+    write_feedback_file(
+        &feedback_path(state, "liked_tracks.json"),
+        &profile.liked_tracks,
+    );
+    write_feedback_file(
+        &feedback_path(state, "disliked_tracks.json"),
+        &profile.disliked_tracks,
+    );
+}
+
 pub fn load_profile(state: &AppState) -> WaveProfile {
-    fs::read_to_string(profile_path(state))
+    let mut profile: WaveProfile = fs::read_to_string(profile_path(state))
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let liked = feedback_path(state, "liked_tracks.json");
+    if liked.exists() {
+        profile.liked_tracks = read_feedback_file(&liked);
+    }
+    let disliked = feedback_path(state, "disliked_tracks.json");
+    if disliked.exists() {
+        profile.disliked_tracks = read_feedback_file(&disliked);
+    }
+    profile
 }
 
 pub fn save_profile(state: &AppState, profile: &WaveProfile) -> Result<(), String> {
     let path = profile_path(state);
-    if let Some(parent) = path.parent() { let _ = fs::create_dir_all(parent); }
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
     let json = serde_json::to_string_pretty(profile).map_err(|e| e.to_string())?;
-    fs::write(path, json).map_err(|e| e.to_string())
+    fs::write(path, json).map_err(|e| e.to_string())?;
+    sync_feedback_files(state, profile);
+    Ok(())
 }
 
 // ---- Listening stats ----------------------------------------------------
@@ -271,7 +481,9 @@ struct Taste {
 
 fn add_artist(taste: &mut Taste, artist: &str, liked: bool, weight: f64) {
     let trimmed = primary_artist_name(artist);
-    if trimmed.is_empty() { return; }
+    if trimmed.is_empty() {
+        return;
+    }
     let key = artist_key(&trimmed);
     if !taste.known_artists.insert(key.clone()) {
         *taste.affinity.entry(key.clone()).or_insert(0.0) += weight;
@@ -279,13 +491,20 @@ fn add_artist(taste: &mut Taste, artist: &str, liked: bool, weight: f64) {
         *taste.affinity.entry(key).or_insert(0.0) += weight;
         taste.artists.push(trimmed);
     }
-    if liked { taste.liked_artists.insert(artist_key(artist)); }
+    if liked {
+        taste.liked_artists.insert(artist_key(artist));
+    }
 }
 
 fn push_ref(out: &mut Vec<WaveTrackRef>, artist: &str, title: &str) {
     let key = norm_key(artist, title);
-    if out.iter().any(|t| norm_key(&t.artist, &t.title) == key) { return; }
-    out.push(WaveTrackRef { artist: artist.to_string(), title: title.to_string() });
+    if out.iter().any(|t| norm_key(&t.artist, &t.title) == key) {
+        return;
+    }
+    out.push(WaveTrackRef {
+        artist: artist.to_string(),
+        title: title.to_string(),
+    });
 }
 
 fn collect_taste(state: &AppState, profile: &WaveProfile) -> Taste {
@@ -293,7 +512,9 @@ fn collect_taste(state: &AppState, profile: &WaveProfile) -> Taste {
     let now = crate::state::now_unix();
 
     // Likes from local wave profile first (strongest signal).
-    for a in &profile.liked_artists { add_artist(&mut taste, a, true, 2.0); }
+    for a in &profile.liked_artists {
+        add_artist(&mut taste, a, true, 2.0);
+    }
     for t in &profile.liked_tracks {
         add_artist(&mut taste, &t.artist, true, 1.5);
         let k = norm_key(&t.artist, &t.title);
@@ -304,14 +525,22 @@ fn collect_taste(state: &AppState, profile: &WaveProfile) -> Taste {
 
     // Completed / liked / skipped from `listening_stats.json`.
     for event in load_listening(state) {
-        if event.artist.trim().is_empty() || event.title.trim().is_empty() { continue; }
+        if event.artist.trim().is_empty() || event.title.trim().is_empty() {
+            continue;
+        }
         let k = norm_key(&event.artist, &event.title);
-        let recency = if event.at > 0 && now - event.at < 60 * 86_400 { 1.0 } else { 0.35 };
+        let recency = if event.at > 0 && now - event.at < 60 * 86_400 {
+            1.0
+        } else {
+            0.35
+        };
         taste.known_tracks.insert(k.clone());
         match event.kind.as_str() {
             "skipped" => {
                 taste.skipped_tracks.insert(k);
-                if let Some(w) = taste.affinity.get_mut(&artist_key(&event.artist)) { *w -= 1.2; }
+                if let Some(w) = taste.affinity.get_mut(&artist_key(&event.artist)) {
+                    *w -= 1.2;
+                }
             }
             "like" => {
                 taste.liked_tracks.insert(k);
@@ -336,9 +565,9 @@ fn collect_taste(state: &AppState, profile: &WaveProfile) -> Taste {
         }
     }
 
-    // Cached library: hearts are strong seeds (❤️ counts as a like). Playlist
-    // tracks are NOT seeds — they only mark what to avoid in "Всё подряд" and
-    // "Незнакомое", so the wave is never a playlist clone.
+    // Cached library + EVERY playlist + liked: automatic taste profile, no picker.
+    // Give extra weight to the largest playlist (often the main ~1355-track library)
+    // and recently added items; keep `playlist_tracks` for dedup / known checks.
     if let Some(lib) = state.get_cached_library() {
         for t in &lib.liked {
             add_artist(&mut taste, &t.artist, true, 1.5);
@@ -347,29 +576,76 @@ fn collect_taste(state: &AppState, profile: &WaveProfile) -> Taste {
             taste.known_tracks.insert(k);
             push_ref(&mut taste.liked_refs, &t.artist, &t.title);
         }
+
+        let cache_len = |pl: &crate::models::Playlist| -> usize {
+            let cached = state
+                .get_cached_playlist(&pl.id)
+                .or_else(|| state.get_cached_playlist(&format!("spotify_{}", pl.id)));
+            let cached_len = cached.as_ref().map(|c| c.tracks.len()).unwrap_or(0);
+            let cached_total = cached.as_ref().map(|c| c.total as usize).unwrap_or(0);
+            cached_len.max(cached_total).max(pl.track_count as usize)
+        };
+        let largest_playlist_id = lib
+            .playlists
+            .iter()
+            .max_by_key(|pl| cache_len(pl))
+            .map(|pl| pl.id.clone());
+
         for pl in &lib.playlists {
-            let mut absorb = |cache: Option<crate::state::PlaylistCache>| {
-                if let Some(cache) = cache {
-                    for t in &cache.tracks {
-                        let k = norm_key(&t.artist, &t.title);
-                        taste.playlist_tracks.insert(k.clone());
-                        taste.known_tracks.insert(k);
+            let cached = state
+                .get_cached_playlist(&pl.id)
+                .or_else(|| state.get_cached_playlist(&format!("spotify_{}", pl.id)));
+            let is_largest = largest_playlist_id.as_deref() == Some(pl.id.as_str());
+            let artist_weight = if is_largest { 0.85 } else { 0.24 };
+            let recent_cut = cached
+                .as_ref()
+                .map(|c| c.tracks.len().saturating_sub(50))
+                .unwrap_or(0);
+
+            if let Some(cache) = cached.as_ref() {
+                for (i, t) in cache.tracks.iter().enumerate() {
+                    let k = norm_key(&t.artist, &t.title);
+                    taste.playlist_tracks.insert(k.clone());
+                    taste.known_tracks.insert(k);
+                    add_artist(&mut taste, &t.artist, false, artist_weight);
+                    // No per-track `added_at` in cache; scan the tail of returned
+                    // playlist order as recently added, plus full-library artist weights.
+                    if i >= recent_cut {
+                        add_artist(&mut taste, &t.artist, false, 0.35);
                     }
                 }
-            };
-            absorb(state.get_cached_playlist(&pl.id));
-            absorb(state.get_cached_playlist(&format!("spotify_{}", pl.id)));
+            } else {
+                // Known keys from cached metadata even when full tracks aren't loaded.
+                let mut absorb = |cache: Option<crate::state::PlaylistCache>| {
+                    if let Some(cache) = cache {
+                        for t in &cache.tracks {
+                            let k = norm_key(&t.artist, &t.title);
+                            taste.playlist_tracks.insert(k.clone());
+                            taste.known_tracks.insert(k);
+                        }
+                    }
+                };
+                absorb(state.get_cached_playlist(&pl.id));
+                absorb(state.get_cached_playlist(&format!("spotify_{}", pl.id)));
+            }
         }
     }
 
     // Learned weights from wave likes/dislikes.
     for (artist, w) in &profile.artist_weights {
-        if *w != 0.0 { add_artist(&mut taste, artist, *w >= 1.0, *w * 0.6); }
+        if *w != 0.0 {
+            add_artist(&mut taste, artist, *w >= 1.0, *w * 0.6);
+        }
     }
-    for a in &profile.disliked_artists { *taste.affinity.entry(artist_key(a)).or_insert(0.0) -= 3.0; }
+    for a in &profile.disliked_artists {
+        *taste.affinity.entry(artist_key(a)).or_insert(0.0) -= 3.0;
+    }
 
     taste.artists.sort_by(|a, b| {
-        taste.affinity.get(&artist_key(b)).unwrap_or(&0.0)
+        taste
+            .affinity
+            .get(&artist_key(b))
+            .unwrap_or(&0.0)
             .partial_cmp(taste.affinity.get(&artist_key(a)).unwrap_or(&0.0))
             .unwrap_or(std::cmp::Ordering::Equal)
     });
@@ -378,60 +654,100 @@ fn collect_taste(state: &AppState, profile: &WaveProfile) -> Taste {
 
 // ---- Deezer (open, no key) ---------------------------------------------
 
-fn encode(value: &str) -> String { url::form_urlencoded::byte_serialize(value.as_bytes()).collect() }
+fn encode(value: &str) -> String {
+    url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
+}
 
 async fn deezer_get(client: &reqwest::Client, url: &str) -> Option<Value> {
     let res = client.get(url).send().await.ok()?;
-    if !res.status().is_success() { return None; }
+    if !res.status().is_success() {
+        return None;
+    }
     res.json::<Value>().await.ok()
 }
 
 async fn deezer_artist_id(client: &reqwest::Client, name: &str) -> Option<i64> {
     let q = encode(name);
-    let json = deezer_get(client, &format!("{DEEZER_API}/search/artist?q={q}&limit=5")).await?;
+    let json = deezer_get(
+        client,
+        &format!("{DEEZER_API}/search/artist?q={q}&limit=12"),
+    )
+    .await?;
     let arr = json["data"].as_array()?;
-    let target = name.trim().to_lowercase();
-    let exact = arr.iter().find(|a| a["name"].as_str().unwrap_or("").trim().to_lowercase() == target);
-    exact.or_else(|| arr.first()).and_then(|a| a["id"].as_i64())
+    // Strict exact artist match (case-insensitive, feat parsing); never take `arr.first()`.
+    let target = name.trim();
+    let exact = arr.iter().find(|a| {
+        let candidate = a["name"].as_str().unwrap_or("").trim();
+        artist_name_matches(candidate, target)
+    })?;
+    exact["id"].as_i64()
 }
 
 fn parse_deezer_track(t: &Value) -> Option<Candidate> {
     let title = t["title"].as_str()?.trim().to_string();
-    let artist = t["artist"]["name"].as_str().unwrap_or_default().trim().to_string();
-    if title.is_empty() || artist.is_empty() { return None; }
+    let artist = t["artist"]["name"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if title.is_empty() || artist.is_empty() {
+        return None;
+    }
     Some(Candidate {
         id: t["id"].as_i64(),
         artist,
         title,
         album: t["album"]["title"].as_str().unwrap_or_default().to_string(),
-        cover: t["album"]["cover_medium"].as_str()
+        cover: t["album"]["cover_medium"]
+            .as_str()
             .or_else(|| t["album"]["cover_big"].as_str())
             .or_else(|| t["album"]["cover"].as_str())
-            .unwrap_or_default().to_string(),
+            .unwrap_or_default()
+            .to_string(),
         duration: t["duration"].as_u64().unwrap_or(0) as u32,
         bpm: t["bpm"].as_f64().unwrap_or(0.0) as f32,
         genre: t["genre"]["name"].as_str().unwrap_or_default().to_string(),
         rank: t["rank"].as_i64().unwrap_or(0),
         source: "deezer".into(),
+        kind: String::new(),
     })
 }
 
 fn collect_array(json: &Value, out: &mut Vec<Candidate>) {
     if let Some(arr) = json["data"].as_array() {
-        for t in arr { if let Some(c) = parse_deezer_track(t) { out.push(c); } }
+        for t in arr {
+            if let Some(c) = parse_deezer_track(t) {
+                out.push(c);
+            }
+        }
     }
 }
 
-async fn deezer_search(client: &reqwest::Client, term: &str, limit: usize, out: &mut Vec<Candidate>) {
+async fn deezer_search(
+    client: &reqwest::Client,
+    term: &str,
+    limit: usize,
+    out: &mut Vec<Candidate>,
+) {
     let q = encode(term);
-    if let Some(j) = deezer_get(client, &format!("{DEEZER_API}/search?q={q}&order=RANKING&limit={limit}")).await {
+    if let Some(j) = deezer_get(
+        client,
+        &format!("{DEEZER_API}/search?q={q}&order=RANKING&limit={limit}"),
+    )
+    .await
+    {
         collect_array(&j, out);
     }
 }
 
 async fn deezer_artist_top(client: &reqwest::Client, id: i64, limit: usize) -> Vec<Candidate> {
     let mut out = Vec::new();
-    if let Some(j) = deezer_get(client, &format!("{DEEZER_API}/artist/{id}/top?limit={limit}")).await {
+    if let Some(j) = deezer_get(
+        client,
+        &format!("{DEEZER_API}/artist/{id}/top?limit={limit}"),
+    )
+    .await
+    {
         collect_array(&j, &mut out);
     }
     out
@@ -439,7 +755,12 @@ async fn deezer_artist_top(client: &reqwest::Client, id: i64, limit: usize) -> V
 
 async fn deezer_related(client: &reqwest::Client, id: i64, limit: usize) -> Vec<(i64, String)> {
     let mut out = Vec::new();
-    if let Some(j) = deezer_get(client, &format!("{DEEZER_API}/artist/{id}/related?limit={limit}")).await {
+    if let Some(j) = deezer_get(
+        client,
+        &format!("{DEEZER_API}/artist/{id}/related?limit={limit}"),
+    )
+    .await
+    {
         if let Some(arr) = j["data"].as_array() {
             for a in arr {
                 if let (Some(rid), Some(name)) = (a["id"].as_i64(), a["name"].as_str()) {
@@ -452,9 +773,15 @@ async fn deezer_related(client: &reqwest::Client, id: i64, limit: usize) -> Vec<
 }
 
 /// Top tracks of related artists (up to `per_artist` each), collected concurrently.
-async fn deezer_related_tops(client: &reqwest::Client, related: &[(i64, String)], per_artist: usize) -> Vec<Candidate> {
-    if related.is_empty() { return Vec::new(); }
-    let ids: Vec<i64> = related.iter().take(10).map(|(id, _)| *id).collect();
+async fn deezer_related_tops(
+    client: &reqwest::Client,
+    related: &[(i64, String)],
+    per_artist: usize,
+) -> Vec<Candidate> {
+    if related.is_empty() {
+        return Vec::new();
+    }
+    let ids: Vec<i64> = related.iter().take(12).map(|(id, _)| *id).collect();
     let futures = ids.into_iter().map(|id| {
         let client = client.clone();
         async move { deezer_artist_top(&client, id, per_artist).await }
@@ -464,7 +791,12 @@ async fn deezer_related_tops(client: &reqwest::Client, related: &[(i64, String)]
 }
 
 /// Full artist discovery: top 15 + radio + related top tracks + artist search by rank.
-async fn deezer_artist_candidates(client: &reqwest::Client, artist: &str, out: &mut Vec<Candidate>, related_limit: usize) {
+async fn deezer_artist_candidates(
+    client: &reqwest::Client,
+    artist: &str,
+    out: &mut Vec<Candidate>,
+    related_limit: usize,
+) {
     if let Some(id) = deezer_artist_id(client, artist).await {
         out.extend(deezer_artist_top(client, id, 15).await);
         if let Some(j) = deezer_get(client, &format!("{DEEZER_API}/artist/{id}/radio")).await {
@@ -478,10 +810,152 @@ async fn deezer_artist_candidates(client: &reqwest::Client, artist: &str, out: &
     deezer_search(client, &expr, 25, out).await;
 }
 
-async fn deezer_seed_track_candidates(client: &reqwest::Client, artist: &str, title: &str, out: &mut Vec<Candidate>) {
+async fn deezer_seed_track_candidates(
+    client: &reqwest::Client,
+    artist: &str,
+    title: &str,
+    out: &mut Vec<Candidate>,
+) {
     // Seed track itself is filtered later; this adds the artist's ecosystem.
     deezer_search(client, &format!("{artist} {title}"), 8, out).await;
     deezer_artist_candidates(client, artist, out, 12).await;
+}
+
+async fn gather_favorite_top(
+    client: &reqwest::Client,
+    artists: &[String],
+    country: &str,
+    out: &mut Vec<Candidate>,
+) {
+    if artists.is_empty() {
+        return;
+    }
+    let futures = artists.iter().take(8).cloned().map(|artist: String| {
+        let client = client.clone();
+        let country = country.to_string();
+        async move {
+            let mut local = Vec::new();
+            if let Some(id) = deezer_artist_id(&client, &artist).await {
+                let mut tracks = Vec::new();
+                let expr = format!("artist:\"{}\"", artist.replace('"', ""));
+                deezer_search(&client, &expr, 10, &mut tracks).await; // `order=RANKING`, only top-10
+                tracks.retain(|t| artist_name_matches(&t.artist, &artist)); // strict exact artist match
+                if tracks.is_empty() {
+                    tracks = deezer_artist_top(&client, id, 10).await;
+                } // source fallback
+                for t in &mut tracks {
+                    t.kind = "favorite".into();
+                }
+                local.extend(tracks.into_iter().take(10));
+            }
+            let mut itunes = itunes_artist_tracks(&client, &artist, &country, 12).await; // supplement RU/CIS + exact match
+            for t in &mut itunes {
+                t.kind = "favorite".into();
+            }
+            itunes.truncate(10);
+            local.extend(itunes);
+            local
+        }
+    });
+    let sets: Vec<Vec<Candidate>> = stream::iter(futures).buffer_unordered(3).collect().await;
+    for mut set in sets {
+        out.append(&mut set);
+    }
+}
+
+async fn gather_related_top(
+    client: &reqwest::Client,
+    artists: &[String],
+    country: &str,
+    out: &mut Vec<Candidate>,
+) {
+    if artists.is_empty() {
+        return;
+    }
+    let futures = artists.iter().take(6).cloned().map(|artist: String| {
+        let client = client.clone();
+        let country = country.to_string();
+        async move {
+            let mut local = Vec::new();
+            let Some(id) = deezer_artist_id(&client, &artist).await else {
+                return local;
+            };
+            let related = deezer_related(&client, id, 12).await; // `related?limit=12`
+            let names: Vec<(i64, String)> = related.iter().take(12).cloned().collect();
+            let mut tops = deezer_related_tops(&client, &names, 5).await; // `/top?limit=5`
+            for t in &mut tops {
+                t.kind = "related".into();
+            }
+            local.extend(tops);
+            // RU/CIS + exact-match supplement for related artists (iTunes `country=ru` when relevant).
+            let related_names: Vec<String> = names.iter().map(|(_, n)| n.clone()).collect();
+            for rel_name in related_names.iter().take(4) {
+                let rel_country = if cyrillic(rel_name) {
+                    "ru"
+                } else {
+                    country.as_str()
+                };
+                let mut extra = itunes_artist_tracks(&client, rel_name, rel_country, 8).await;
+                for t in &mut extra {
+                    t.kind = "related".into();
+                }
+                extra.truncate(3);
+                local.extend(extra);
+            }
+            local
+        }
+    });
+    let sets: Vec<Vec<Candidate>> = stream::iter(futures).buffer_unordered(3).collect().await;
+    for mut set in sets {
+        out.append(&mut set);
+    }
+}
+
+fn known_library_candidates(
+    state: &AppState,
+    history: &HashSet<String>,
+    recently_played: &HashSet<String>,
+    out: &mut Vec<Candidate>,
+) {
+    let Some(lib) = state.get_cached_library() else {
+        return;
+    };
+    let mut seen = HashSet::new();
+    let mut add_track = |t: &crate::models::Track, out: &mut Vec<Candidate>| {
+        if t.artist.trim().is_empty() || t.title.trim().is_empty() {
+            return;
+        }
+        let key = norm_key(&t.artist, &t.title);
+        if history.contains(&key) || recently_played.contains(&key) || !seen.insert(key) {
+            return;
+        }
+        out.push(Candidate {
+            id: None,
+            artist: t.artist.clone(),
+            title: t.title.clone(),
+            album: t.album.clone(),
+            cover: t.cover.clone(),
+            duration: t.duration,
+            bpm: 0.0,
+            genre: String::new(),
+            rank: 550_000,
+            source: "history".into(),
+            kind: "known".into(),
+        });
+    };
+    for t in &lib.liked {
+        add_track(t, out);
+    }
+    for pl in &lib.playlists {
+        let cache = state
+            .get_cached_playlist(&pl.id)
+            .or_else(|| state.get_cached_playlist(&format!("spotify_{}", pl.id)));
+        if let Some(cache) = cache {
+            for t in &cache.tracks {
+                add_track(t, out);
+            }
+        }
+    }
 }
 
 async fn deezer_chart(client: &reqwest::Client, out: &mut Vec<Candidate>) {
@@ -499,31 +973,55 @@ async fn deezer_track_bpm(client: &reqwest::Client, id: i64) -> f32 {
 
 /// Real BPM for the most popular candidates lacking it (`GET /track/{id}`), max 24.
 async fn enrich_bpm(client: &reqwest::Client, pool: &mut [Candidate]) {
-    let targets: Vec<(usize, i64)> = pool.iter().enumerate()
+    let targets: Vec<(usize, i64)> = pool
+        .iter()
+        .enumerate()
         .filter(|(_, c)| c.bpm <= 0.0 && c.id.is_some() && c.source == "deezer")
         .map(|(i, c)| (i, c.id.unwrap_or(0)))
         .take(24)
         .collect();
-    if targets.is_empty() { return; }
+    if targets.is_empty() {
+        return;
+    }
     let futures = targets.into_iter().map(|(index, id)| {
         let client = client.clone();
         async move { (index, deezer_track_bpm(&client, id).await) }
     });
     let results: Vec<(usize, f32)> = stream::iter(futures).buffer_unordered(6).collect().await;
-    for (index, bpm) in results { if bpm > 0.0 { pool[index].bpm = bpm; } }
+    for (index, bpm) in results {
+        if bpm > 0.0 {
+            pool[index].bpm = bpm;
+        }
+    }
 }
 
 // ---- Apple iTunes Search (free, no key) ---------------------------------
 
 fn parse_itunes_results(json: &Value) -> Vec<Candidate> {
     let mut out = Vec::new();
-    let Some(arr) = json["results"].as_array() else { return out; };
+    let Some(arr) = json["results"].as_array() else {
+        return out;
+    };
     for (index, t) in arr.iter().enumerate() {
-        if t["wrapperType"].as_str() != Some("track") && t["kind"].as_str() != Some("song") { continue; }
-        let title = t["trackName"].as_str().unwrap_or_default().trim().to_string();
-        let artist = t["artistName"].as_str().unwrap_or_default().trim().to_string();
-        if title.is_empty() || artist.is_empty() { continue; }
-        let cover = t["artworkUrl100"].as_str().unwrap_or_default()
+        if t["wrapperType"].as_str() != Some("track") && t["kind"].as_str() != Some("song") {
+            continue;
+        }
+        let title = t["trackName"]
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let artist = t["artistName"]
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if title.is_empty() || artist.is_empty() {
+            continue;
+        }
+        let cover = t["artworkUrl100"]
+            .as_str()
+            .unwrap_or_default()
             .replace("100x100bb", "600x600bb")
             .replace("100x100", "600x600");
         out.push(Candidate {
@@ -534,51 +1032,90 @@ fn parse_itunes_results(json: &Value) -> Vec<Candidate> {
             cover,
             duration: (t["trackTimeMillis"].as_u64().unwrap_or(0) / 1000) as u32,
             bpm: 0.0,
-            genre: t["primaryGenreName"].as_str().unwrap_or_default().to_string(),
+            genre: t["primaryGenreName"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
             // iTunes has no `rank`; keep chart-position popularity so it survives filter.
-            rank: 900_000i64.saturating_sub(index as i64 * 20_000).max(120_000),
+            rank: 900_000i64
+                .saturating_sub(index as i64 * 20_000)
+                .max(120_000),
             source: "itunes".into(),
+            kind: String::new(),
         });
     }
     out
 }
 
-async fn itunes_search(client: &reqwest::Client, term: &str, country: &str, limit: usize) -> Vec<Candidate> {
+async fn itunes_search(
+    client: &reqwest::Client,
+    term: &str,
+    country: &str,
+    limit: usize,
+) -> Vec<Candidate> {
     let q = encode(term);
-    let url = format!("{ITUNES_API}/search?term={q}&country={country}&media=music&entity=song&limit={limit}");
+    let url = format!(
+        "{ITUNES_API}/search?term={q}&country={country}&media=music&entity=song&limit={limit}"
+    );
     match client.get(url).send().await {
-        Ok(res) if res.status().is_success() => res.json::<Value>().await.map(|j| parse_itunes_results(&j)).unwrap_or_default(),
+        Ok(res) if res.status().is_success() => res
+            .json::<Value>()
+            .await
+            .map(|j| parse_itunes_results(&j))
+            .unwrap_or_default(),
         _ => Vec::new(),
     }
 }
 
-async fn itunes_artist_tracks(client: &reqwest::Client, artist: &str, country: &str, limit: usize) -> Vec<Candidate> {
-    let target = artist.trim().to_lowercase();
-    itunes_search(client, artist, country, limit).await.into_iter()
-        .filter(|c| {
-            let name = c.artist.to_lowercase();
-            name.contains(&target) || target.contains(&name)
-        })
+async fn itunes_artist_tracks(
+    client: &reqwest::Client,
+    artist: &str,
+    country: &str,
+    limit: usize,
+) -> Vec<Candidate> {
+    let target = artist.trim();
+    itunes_search(client, artist, country, limit)
+        .await
+        .into_iter()
+        .filter(|c| artist_name_matches(&c.artist, target)) // exact name match; no `contains`
         .collect()
 }
 
 // ---- Spotify (optional, OAuth; graceful fallback) ----------------------
 
 async fn spotify_recommendations(state: &AppState, seeds: &[String], out: &mut Vec<Candidate>) {
-    if !crate::spotify::is_authenticated(state) || seeds.is_empty() { return; }
+    if !crate::spotify::is_authenticated(state) || seeds.is_empty() {
+        return;
+    }
     let mut artist_ids: Vec<String> = Vec::new();
     for name in seeds.iter().take(3) {
         let q = encode(name);
-        if let Ok(j) = crate::spotify::spotify_get_public(state, &format!("https://api.spotify.com/v1/search?q={q}&type=artist&limit=1")).await {
-            if let Some(id) = j["artists"]["items"].as_array().and_then(|a| a.first()).and_then(|x| x["id"].as_str()) {
+        if let Ok(j) = crate::spotify::spotify_get_public(
+            state,
+            &format!("https://api.spotify.com/v1/search?q={q}&type=artist&limit=1"),
+        )
+        .await
+        {
+            if let Some(id) = j["artists"]["items"]
+                .as_array()
+                .and_then(|a| a.first())
+                .and_then(|x| x["id"].as_str())
+            {
                 artist_ids.push(id.to_string());
             }
         }
     }
-    if artist_ids.is_empty() { return; }
+    if artist_ids.is_empty() {
+        return;
+    }
 
     for id in artist_ids.iter().take(2) {
-        if let Ok(j) = crate::spotify::spotify_get_public(state, &format!("https://api.spotify.com/v1/artists/{id}/related-artists")).await {
+        if let Ok(j) = crate::spotify::spotify_get_public(
+            state,
+            &format!("https://api.spotify.com/v1/artists/{id}/related-artists"),
+        )
+        .await
+        {
             if let Some(arr) = j["artists"].as_array() {
                 for rel in arr.iter().take(3) {
                     if let Some(rid) = rel["id"].as_str() {
@@ -591,25 +1128,47 @@ async fn spotify_recommendations(state: &AppState, seeds: &[String], out: &mut V
         }
     }
 
-    let seed = artist_ids.iter().take(5).cloned().collect::<Vec<_>>().join(",");
-    if let Ok(j) = crate::spotify::spotify_get_public(state, &format!("https://api.spotify.com/v1/recommendations?seed_artists={seed}&limit=20")).await {
+    let seed = artist_ids
+        .iter()
+        .take(5)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(",");
+    if let Ok(j) = crate::spotify::spotify_get_public(
+        state,
+        &format!("https://api.spotify.com/v1/recommendations?seed_artists={seed}&limit=20"),
+    )
+    .await
+    {
         push_spotify_tracks(&j, out);
     }
 }
 
 fn push_spotify_tracks(json: &Value, out: &mut Vec<Candidate>) {
-    let arr = json["tracks"].as_array().or_else(|| json["items"].as_array());
+    let arr = json["tracks"]
+        .as_array()
+        .or_else(|| json["items"].as_array());
     if let Some(arr) = arr {
         for t in arr {
             let title = t["name"].as_str().unwrap_or_default().trim().to_string();
-            let artist = t["artists"].as_array()
-                .map(|a| a.iter().filter_map(|x| x["name"].as_str()).collect::<Vec<_>>().join(", "))
+            let artist = t["artists"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x["name"].as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
                 .unwrap_or_default();
-            if title.is_empty() || artist.is_empty() { continue; }
-            let cover = t["album"]["images"].as_array()
+            if title.is_empty() || artist.is_empty() {
+                continue;
+            }
+            let cover = t["album"]["images"]
+                .as_array()
                 .and_then(|a| a.last().or_else(|| a.first()))
                 .and_then(|i| i["url"].as_str())
-                .unwrap_or_default().to_string();
+                .unwrap_or_default()
+                .to_string();
             out.push(Candidate {
                 id: None,
                 artist,
@@ -621,6 +1180,7 @@ fn push_spotify_tracks(json: &Value, out: &mut Vec<Candidate>) {
                 genre: String::new(),
                 rank: t["popularity"].as_i64().unwrap_or(0) * 10_000,
                 source: "spotify".into(),
+                kind: String::new(),
             });
         }
     }
@@ -629,39 +1189,112 @@ fn push_spotify_tracks(json: &Value, out: &mut Vec<Candidate>) {
 // ---- Filtering + weighting ---------------------------------------------
 
 fn recently_played_keys(profile: &WaveProfile) -> HashSet<String> {
-    profile.recently_played.iter().take(120).map(|p| norm_key(&p.artist, &p.title)).collect()
+    profile
+        .recently_played
+        .iter()
+        .take(120)
+        .map(|p| norm_key(&p.artist, &p.title))
+        .collect()
 }
 
 fn disliked_keys(profile: &WaveProfile) -> HashSet<String> {
-    let mut s: HashSet<String> = profile.disliked_tracks.iter().map(|t| norm_key(&t.artist, &t.title)).collect();
-    for a in &profile.disliked_artists { s.insert(format!("artist::{}", artist_key(a))); }
+    let mut s: HashSet<String> = profile
+        .disliked_tracks
+        .iter()
+        .map(|t| norm_key(&t.artist, &t.title))
+        .collect();
+    for a in &profile.disliked_artists {
+        s.insert(format!("artist::{}", artist_key(a)));
+    }
     s
+}
+
+fn disliked_artist_keys(profile: &WaveProfile) -> HashSet<String> {
+    profile
+        .disliked_artists
+        .iter()
+        .flat_map(|a| {
+            let mut keys = artist_names(a);
+            let k = artist_key(a);
+            let n = artist_name_key(a);
+            keys.push(k);
+            keys.push(n);
+            keys
+        })
+        .filter(|x| !x.is_empty())
+        .collect()
 }
 
 fn is_instrumental(c: &Candidate) -> bool {
     let t = format!("{} {}", c.title, c.album).to_lowercase();
-    t.contains("instrumental") || t.contains("karaoke") || t.contains("no vocals") || t.contains("без слов")
+    t.contains("instrumental")
+        || t.contains("karaoke")
+        || t.contains("no vocals")
+        || t.contains("без слов")
 }
 
 fn is_energetic_genre(genre: &str) -> bool {
     let g = genre.to_lowercase();
-    ["hip-hop", "hip hop", "rap", "trap", "phonk", "dance", "pop", "rock", "electro", "edm", "house", "techno", "drum"]
-        .iter().any(|w| g.contains(w))
+    [
+        "hip-hop", "hip hop", "rap", "trap", "phonk", "dance", "pop", "rock", "electro", "edm",
+        "house", "techno", "drum",
+    ]
+    .iter()
+    .any(|w| g.contains(w))
 }
 
 fn is_calm_genre(genre: &str) -> bool {
     let g = genre.to_lowercase();
-    ["chill", "r&b", "rnb", "acoustic", "lo-fi", "lofi", "ambient", "singer", "ballad", "soul"]
-        .iter().any(|w| g.contains(w))
+    [
+        "chill", "r&b", "rnb", "acoustic", "lo-fi", "lofi", "ambient", "singer", "ballad", "soul",
+    ]
+    .iter()
+    .any(|w| g.contains(w))
 }
 
 fn mood_score(c: &Candidate, mood: &str) -> f32 {
     let bpm = c.bpm;
     match mood {
-        "Бодрое" => if bpm >= 118.0 { 3.0 } else if bpm >= 100.0 { 1.0 } else if is_energetic_genre(&c.genre) { 1.5 } else { 0.0 },
-        "Весёлое" => if (105.0..=145.0).contains(&bpm) { 2.0 } else if bpm >= 95.0 || is_energetic_genre(&c.genre) { 0.5 } else { 0.0 },
-        "Спокойное" => if bpm > 0.0 && bpm <= 105.0 { 3.0 } else if is_calm_genre(&c.genre) { 2.0 } else if bpm <= 115.0 { 0.5 } else { 0.0 },
-        "Грустное" => if bpm > 0.0 && bpm <= 110.0 { 2.5 } else if is_calm_genre(&c.genre) { 1.5 } else { 0.0 },
+        "Бодрое" => {
+            if bpm >= 118.0 {
+                3.0
+            } else if bpm >= 100.0 {
+                1.0
+            } else if is_energetic_genre(&c.genre) {
+                1.5
+            } else {
+                0.0
+            }
+        }
+        "Весёлое" => {
+            if (105.0..=145.0).contains(&bpm) {
+                2.0
+            } else if bpm >= 95.0 || is_energetic_genre(&c.genre) {
+                0.5
+            } else {
+                0.0
+            }
+        }
+        "Спокойное" => {
+            if bpm > 0.0 && bpm <= 105.0 {
+                3.0
+            } else if is_calm_genre(&c.genre) {
+                2.0
+            } else if bpm <= 115.0 {
+                0.5
+            } else {
+                0.0
+            }
+        }
+        "Грустное" => {
+            if bpm > 0.0 && bpm <= 110.0 {
+                2.5
+            } else if is_calm_genre(&c.genre) {
+                1.5
+            } else {
+                0.0
+            }
+        }
         _ => 0.0,
     }
 }
@@ -669,26 +1302,91 @@ fn mood_score(c: &Candidate, mood: &str) -> f32 {
 fn activity_score(c: &Candidate, activity: &str) -> f32 {
     let bpm = c.bpm;
     match activity {
-        "Просыпаюсь" => if (95.0..=130.0).contains(&bpm) { 1.5 } else if is_energetic_genre(&c.genre) { 0.5 } else { 0.0 },
-        "В дороге" => if (95.0..=130.0).contains(&bpm) { 1.5 } else if bpm > 0.0 { 0.3 } else { 0.0 },
-        "Работаю / Учусь" => if (70.0..=110.0).contains(&bpm) || bpm == 0.0 { 1.0 } else { -0.5 },
-        "Тренируюсь" => if bpm >= 118.0 { 3.0 } else if bpm >= 105.0 || is_energetic_genre(&c.genre) { 1.0 } else { 0.0 },
-        "Вечеринка" => if bpm >= 118.0 { 3.0 } else if bpm >= 100.0 || is_energetic_genre(&c.genre) { 1.0 } else { 0.0 },
-        "Засыпаю" => if bpm > 0.0 && bpm <= 95.0 { 3.0 } else if is_calm_genre(&c.genre) { 2.0 } else if bpm <= 105.0 { 1.0 } else { 0.0 },
+        "Просыпаюсь" => {
+            if (95.0..=130.0).contains(&bpm) {
+                1.5
+            } else if is_energetic_genre(&c.genre) {
+                0.5
+            } else {
+                0.0
+            }
+        }
+        "В дороге" => {
+            if (95.0..=130.0).contains(&bpm) {
+                1.5
+            } else if bpm > 0.0 {
+                0.3
+            } else {
+                0.0
+            }
+        }
+        "Работаю / Учусь" => {
+            if (70.0..=110.0).contains(&bpm) || bpm == 0.0 {
+                1.0
+            } else {
+                -0.5
+            }
+        }
+        "Тренируюсь" => {
+            if bpm >= 118.0 {
+                3.0
+            } else if bpm >= 105.0 || is_energetic_genre(&c.genre) {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        "Вечеринка" => {
+            if bpm >= 118.0 {
+                3.0
+            } else if bpm >= 100.0 || is_energetic_genre(&c.genre) {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        "Засыпаю" => {
+            if bpm > 0.0 && bpm <= 95.0 {
+                3.0
+            } else if is_calm_genre(&c.genre) {
+                2.0
+            } else if bpm <= 105.0 {
+                1.0
+            } else {
+                0.0
+            }
+        }
         _ => 0.0,
     }
 }
 
 fn is_wordless_genre(genre: &str) -> bool {
     let g = genre.to_lowercase();
-    ["phonk", "lo-fi", "lofi", "electronic", "ambient", "instrumental", "soundtrack", "chill", "downtempo", "edm", "house", "techno", "trap"]
-        .iter().any(|w| g.contains(w))
+    [
+        "phonk",
+        "lo-fi",
+        "lofi",
+        "electronic",
+        "ambient",
+        "instrumental",
+        "soundtrack",
+        "chill",
+        "downtempo",
+        "edm",
+        "house",
+        "techno",
+        "trap",
+    ]
+    .iter()
+    .any(|w| g.contains(w))
 }
 
 /// "Без слов": instrumental flag or an explicitly wordless genre. Unknown genre
 /// (common for Deezer) is kept — scoring still favors instrumentals.
 fn passes_wordless(c: &Candidate) -> bool {
-    if is_instrumental(c) { return true; }
+    if is_instrumental(c) {
+        return true;
+    }
     let g = c.genre.trim();
     g.is_empty() || is_wordless_genre(g)
 }
@@ -713,18 +1411,33 @@ fn passes_mood_hard(c: &Candidate, mood: &str, activity: &str) -> bool {
     let calm = mood == "Спокойное" || activity == "Засыпаю" || mood == "Грустное";
     // When BPM is known, enforce the requested tempo. Unknown BPM falls back to
     // genre hints (or is kept with a score penalty) — many Deezer tracks report 0.
-    if energetic && c.bpm > 0.0 && c.bpm < 118.0 && !is_energetic_genre(&c.genre) { return false; }
+    if energetic && c.bpm > 0.0 && c.bpm < 118.0 && !is_energetic_genre(&c.genre) {
+        return false;
+    }
     if calm && c.bpm > 0.0 {
-        let limit = if mood == "Грустное" { 110.0 } else { 105.0 };
-        if c.bpm > limit && !is_calm_genre(&c.genre) { return false; }
+        let limit = if mood == "Грустное" {
+            110.0
+        } else {
+            105.0
+        };
+        if c.bpm > limit && !is_calm_genre(&c.genre) {
+            return false;
+        }
     }
     true
 }
 
 // ---- Discovery helpers --------------------------------------------------
 
-async fn gather_deezer_artists(client: &reqwest::Client, artists: &[String], related_limit: usize, out: &mut Vec<Candidate>) {
-    if artists.is_empty() { return; }
+async fn gather_deezer_artists(
+    client: &reqwest::Client,
+    artists: &[String],
+    related_limit: usize,
+    out: &mut Vec<Candidate>,
+) {
+    if artists.is_empty() {
+        return;
+    }
     let futures = artists.iter().take(6).cloned().map(|artist: String| {
         let client = client.clone();
         async move {
@@ -734,21 +1447,37 @@ async fn gather_deezer_artists(client: &reqwest::Client, artists: &[String], rel
         }
     });
     let sets: Vec<Vec<Candidate>> = stream::iter(futures).buffer_unordered(3).collect().await;
-    for mut set in sets { out.append(&mut set); }
+    for mut set in sets {
+        out.append(&mut set);
+    }
 }
 
-async fn gather_itunes_artists(client: &reqwest::Client, artists: &[String], country: &str, out: &mut Vec<Candidate>) {
-    if artists.is_empty() { return; }
+async fn gather_itunes_artists(
+    client: &reqwest::Client,
+    artists: &[String],
+    country: &str,
+    out: &mut Vec<Candidate>,
+) {
+    if artists.is_empty() {
+        return;
+    }
     let futures = artists.iter().take(6).cloned().map(|artist: String| {
         let client = client.clone();
         let country = country.to_string();
         async move { itunes_artist_tracks(&client, &artist, &country, 25).await }
     });
     let sets: Vec<Vec<Candidate>> = stream::iter(futures).buffer_unordered(3).collect().await;
-    for mut set in sets { out.append(&mut set); }
+    for mut set in sets {
+        out.append(&mut set);
+    }
 }
 
-async fn gather_genre_queries(client: &reqwest::Client, queries: &[&str], country: &str, out: &mut Vec<Candidate>) {
+async fn gather_genre_queries(
+    client: &reqwest::Client,
+    queries: &[&str],
+    country: &str,
+    out: &mut Vec<Candidate>,
+) {
     let owned: Vec<String> = queries.iter().map(|q| q.to_string()).collect();
     let futures = owned.into_iter().map(|q| {
         let client = client.clone();
@@ -762,17 +1491,30 @@ async fn gather_genre_queries(client: &reqwest::Client, queries: &[&str], countr
         }
     });
     let sets: Vec<Vec<Candidate>> = stream::iter(futures).buffer_unordered(3).collect().await;
-    for mut set in sets { out.append(&mut set); }
+    for mut set in sets {
+        out.append(&mut set);
+    }
 }
 
 /// Discover unknown artists (related to liked seeds) for the "Незнакомое" mode.
-async fn gather_unknown_artists(client: &reqwest::Client, seeds: &[String], taste: &Taste, country: &str, out: &mut Vec<Candidate>) {
+async fn gather_unknown_artists(
+    client: &reqwest::Client,
+    seeds: &[String],
+    taste: &Taste,
+    country: &str,
+    out: &mut Vec<Candidate>,
+) {
     let mut related_names: Vec<String> = Vec::new();
     for seed in seeds.iter().take(6) {
-        let Some(id) = deezer_artist_id(client, seed).await else { continue; };
+        let Some(id) = deezer_artist_id(client, seed).await else {
+            continue;
+        };
         for (_, name) in deezer_related(client, id, 20).await {
             if !taste.known_artists.contains(&artist_key(&name))
-                && !related_names.iter().any(|n| artist_key(n) == artist_key(&name)) {
+                && !related_names
+                    .iter()
+                    .any(|n| artist_key(n) == artist_key(&name))
+            {
                 related_names.push(name);
             }
         }
@@ -792,50 +1534,103 @@ fn filter_and_score(
     history: &HashSet<String>,
     excluded: &HashSet<String>,
 ) -> Vec<Candidate> {
-    let disliked_artist_keys: HashSet<String> = profile.disliked_artists.iter().map(|a| artist_key(a)).collect();
+    let disliked_artist_keys = disliked_artist_keys(profile);
     let mut seen: HashSet<String> = HashSet::new();
     let mut scored: Vec<(f32, Candidate)> = Vec::new();
 
     for c in pool {
-        if c.title.trim().is_empty() || c.artist.trim().is_empty() { continue; }
-        if !passes_popularity(&c) { continue; }
-        if is_blacklisted_candidate(&c.artist, &c.title, &filters.language) { continue; }
-        if !passes_language(&c, &filters.language) { continue; }
-        if filters.language == "Без слов" && !passes_wordless(&c) { continue; }
-        if !passes_mood_hard(&c, &filters.mood, &filters.activity) { continue; }
+        if c.title.trim().is_empty() || c.artist.trim().is_empty() {
+            continue;
+        }
+        if !passes_popularity(&c) {
+            continue;
+        }
+        if is_blacklisted_candidate(&c.artist, &c.title, &filters.language) {
+            continue;
+        }
+        if !passes_language(&c, &filters.language) {
+            continue;
+        }
+        if filters.language == "Без слов" && !passes_wordless(&c) {
+            continue;
+        }
+        if !passes_mood_hard(&c, &filters.mood, &filters.activity) {
+            continue;
+        }
 
         let key = c.key();
-        if key == "::" || excluded.contains(&key) || history.contains(&key) || seen.contains(&key) { continue; }
-        if taste.skipped_tracks.contains(&key) { continue; }
-        if disliked_artist_keys.contains(&artist_key(&c.artist)) { continue; }
+        if key == "::" || excluded.contains(&key) || history.contains(&key) || seen.contains(&key) {
+            continue;
+        }
+        if taste.skipped_tracks.contains(&key) {
+            continue;
+        }
+        if track_has_artist(&c.artist, &c.title, &disliked_artist_keys) {
+            continue;
+        }
         if let Some(s) = seed {
-            if s.kind == "track" && norm_key(&s.artist, &s.title) == key { continue; }
+            if s.kind == "track" && norm_key(&s.artist, &s.title) == key {
+                continue;
+            }
         }
         // Do not clone user playlists in "Всё подряд"/"Незнакомое".
-        if (character == "Всё подряд" || character == "Незнакомое") && taste.playlist_tracks.contains(&key) { continue; }
-        if character == "Незнакомое" && (taste.known_tracks.contains(&key) || taste.known_artists.contains(&artist_key(&c.artist))) { continue; }
+        if (character == "Всё подряд" || character == "Незнакомое")
+            && taste.playlist_tracks.contains(&key)
+        {
+            continue;
+        }
+        if character == "Незнакомое"
+            && (taste.known_tracks.contains(&key)
+                || taste.known_artists.contains(&artist_key(&c.artist)))
+        {
+            continue;
+        }
 
         let ak = artist_key(&c.artist);
         let mut score = 1.0_f32;
         score += (c.rank as f32 / 250_000.0).min(4.0);
         score += (*taste.affinity.get(&ak).unwrap_or(&0.0) as f32).clamp(-3.0, 4.0);
-        if taste.liked_artists.contains(&ak) { score += 2.5; }
-        if taste.liked_tracks.contains(&key) { score += 3.5; }
-        if taste.completed_tracks.contains(&key) { score += 2.5; }
-        if taste.playlist_tracks.contains(&key) { score += 0.8; }
+        if taste.liked_artists.contains(&ak) {
+            score += 2.5;
+        }
+        if taste.liked_tracks.contains(&key) {
+            score += 3.5;
+        }
+        if taste.completed_tracks.contains(&key) {
+            score += 2.5;
+        }
+        if taste.playlist_tracks.contains(&key) {
+            score += 0.8;
+        }
         score += mood_score(&c, &filters.mood);
         score += activity_score(&c, &filters.activity);
-        if filters.language == "Без слов" && is_instrumental(&c) { score += 2.0; }
-        if filters.language == "На русском" && cyrillic(&c.artist) { score += 1.0; }
-        if filters.language == "Иностранные" && !cyrillic(&c.artist) { score += 0.5; }
+        if filters.language == "Без слов" && is_instrumental(&c) {
+            score += 2.0;
+        }
+        if filters.language == "На русском" && cyrillic(&c.artist) {
+            score += 1.0;
+        }
+        if filters.language == "Иностранные" && !cyrillic(&c.artist) {
+            score += 0.5;
+        }
         // Explicit seed artist/ecosystem.
         if let Some(s) = seed {
-            if artist_key(&s.artist) == ak { score += 4.5; }
+            if artist_key(&s.artist) == ak {
+                score += 4.5;
+            }
         }
-        if character == "Популярное" { score += (c.rank as f32 / 80_000.0).min(6.0); }
-        if character == "Незнакомое" && !taste.known_artists.contains(&ak) { score += 2.0; }
-        if c.source == "itunes" { score += 0.4; }
-        if c.source == "spotify" { score += 0.2; }
+        if character == "Популярное" {
+            score += (c.rank as f32 / 80_000.0).min(6.0);
+        }
+        if character == "Незнакомое" && !taste.known_artists.contains(&ak) {
+            score += 2.0;
+        }
+        if c.source == "itunes" {
+            score += 0.4;
+        }
+        if c.source == "spotify" {
+            score += 0.2;
+        }
         // Small jitter so repeated "Встряхнуть волну" is not identical, but
         // never enough to push low-ranked background tracks to the top.
         score += rand::random::<f32>() * 0.35;
@@ -848,9 +1643,101 @@ fn filter_and_score(
     scored.into_iter().map(|(_, c)| c).collect()
 }
 
+fn take_default_kind(
+    ranked: &[Candidate],
+    kind: &str,
+    quota: usize,
+    out: &mut Vec<Candidate>,
+    artist_counts: &mut HashMap<String, usize>,
+    used: &mut HashSet<String>,
+) {
+    if quota == 0 {
+        return;
+    }
+    let target_len = out.len() + quota;
+    for c in ranked {
+        if out.len() >= target_len {
+            break;
+        }
+        if c.kind != kind {
+            continue;
+        }
+        let key = c.key();
+        let ak = artist_key(&c.artist);
+        if used.contains(&key) {
+            continue;
+        }
+        let n = artist_counts.get(&ak).copied().unwrap_or(0);
+        if n >= 2 {
+            continue;
+        }
+        artist_counts.insert(ak, n + 1);
+        used.insert(key);
+        out.push(c.clone());
+    }
+}
+
 fn select_tracks(mut ranked: Vec<Candidate>, character: &str, want: usize) -> Vec<Candidate> {
     let seed_artist = None::<String>; // reserved: artist cap below is uniform
     let _ = seed_artist;
+
+    // DEFAULT «Моя волна» / Всё подряд mix:
+    //   45% other top hits from favorite artists (not already in playlists)
+    //   45% top hits from similar artists
+    //   10% verified long-unplayed library / liked tracks
+    // Fill any shortfall from the remaining ranked pool; never pad with junk.
+    if character == "Всё подряд" {
+        let mut out: Vec<Candidate> = Vec::new();
+        let mut artist_counts: HashMap<String, usize> = HashMap::new();
+        let mut used: HashSet<String> = HashSet::new();
+        let want_favorite = want * 45 / 100;
+        let want_related = want * 45 / 100;
+        let want_known = want - want_favorite - want_related;
+        take_default_kind(
+            &ranked,
+            "favorite",
+            want_favorite,
+            &mut out,
+            &mut artist_counts,
+            &mut used,
+        );
+        take_default_kind(
+            &ranked,
+            "related",
+            want_related,
+            &mut out,
+            &mut artist_counts,
+            &mut used,
+        );
+        take_default_kind(
+            &ranked,
+            "known",
+            want_known,
+            &mut out,
+            &mut artist_counts,
+            &mut used,
+        );
+        for c in &ranked {
+            if out.len() >= want {
+                break;
+            }
+            let key = c.key();
+            let ak = artist_key(&c.artist);
+            if used.contains(&key) {
+                continue;
+            }
+            let n = artist_counts.get(&ak).copied().unwrap_or(0);
+            if n >= 2 {
+                continue;
+            }
+            artist_counts.insert(ak, n + 1);
+            used.insert(key);
+            out.push(c.clone());
+        }
+        out.truncate(want);
+        return out;
+    }
+
     let mut out: Vec<Candidate> = Vec::new();
     let mut artist_counts: HashMap<String, usize> = HashMap::new();
     let cap = 2usize;
@@ -858,13 +1745,21 @@ fn select_tracks(mut ranked: Vec<Candidate>, character: &str, want: usize) -> Ve
     if character == "Любимое" {
         // 65% already completed/liked + 35% fresh hits from the same artists.
         let known_quota = (want * 13) / 20;
-        let (known, fresh): (Vec<Candidate>, Vec<Candidate>) = ranked.drain(..).partition(|c| c.source == "history");
-        let take = |items: Vec<Candidate>, quota: usize, out: &mut Vec<Candidate>, counts: &mut HashMap<String, usize>| {
+        let (known, fresh): (Vec<Candidate>, Vec<Candidate>) =
+            ranked.drain(..).partition(|c| c.source == "history");
+        let take = |items: Vec<Candidate>,
+                    quota: usize,
+                    out: &mut Vec<Candidate>,
+                    counts: &mut HashMap<String, usize>| {
             for c in items {
-                if out.len() >= quota { break; }
+                if out.len() >= quota {
+                    break;
+                }
                 let ak = artist_key(&c.artist);
                 let n = counts.get(&ak).copied().unwrap_or(0);
-                if n >= cap { continue; }
+                if n >= cap {
+                    continue;
+                }
                 counts.insert(ak, n + 1);
                 out.push(c);
             }
@@ -875,10 +1770,14 @@ fn select_tracks(mut ranked: Vec<Candidate>, character: &str, want: usize) -> Ve
     }
 
     for c in ranked.drain(..) {
-        if out.len() >= want { break; }
+        if out.len() >= want {
+            break;
+        }
         let ak = artist_key(&c.artist);
         let n = artist_counts.get(&ak).copied().unwrap_or(0);
-        if n >= cap { continue; }
+        if n >= cap {
+            continue;
+        }
         artist_counts.insert(ak, n + 1);
         out.push(c);
     }
@@ -896,11 +1795,19 @@ pub async fn wave_generate(
     exclude: Option<Vec<String>>,
 ) -> Result<Vec<Track>, String> {
     let profile = load_profile(&state);
-    let filters = if filters.character.is_empty() && filters.language.is_empty() { profile.filters.clone() } else { filters };
+    let filters = if filters.character.is_empty() && filters.language.is_empty() {
+        profile.filters.clone()
+    } else {
+        filters
+    };
     let want = count.unwrap_or(24).clamp(4, 60);
     let character = filters.character.clone();
     let language = filters.language.clone();
-    let country = if language == "На русском" { "ru" } else { "us" };
+    let country = if language == "На русском" {
+        "ru"
+    } else {
+        "us"
+    };
 
     let client = state.http.clone();
     let taste = collect_taste(&state, &profile);
@@ -911,7 +1818,9 @@ pub async fn wave_generate(
     let mut seed_artists: Vec<String> = Vec::new();
     if let Some(s) = &seed {
         let artist = primary_artist_name(&s.artist);
-        if !artist.is_empty() { seed_artists.push(artist.clone()); }
+        if !artist.is_empty() {
+            seed_artists.push(artist.clone());
+        }
         let seed_country = if cyrillic(&artist) { "ru" } else { country };
         if s.kind == "track" && !s.title.trim().is_empty() {
             deezer_seed_track_candidates(&client, &artist, s.title.trim(), &mut pool).await;
@@ -923,7 +1832,9 @@ pub async fn wave_generate(
     }
 
     // Language-aware favourite seeds (Russian artists only for "На русском").
-    let mut liked_seeds: Vec<String> = taste.artists.iter()
+    let mut liked_seeds: Vec<String> = taste
+        .artists
+        .iter()
         .filter(|a| match language.as_str() {
             "На русском" => cyrillic(a),
             "Иностранные" => !cyrillic(a),
@@ -951,7 +1862,11 @@ pub async fn wave_generate(
             gather_itunes_artists(&client, &liked_seeds, country, &mut pool).await;
         }
         "Незнакомое" => {
-            let seeds = if seed_artists.is_empty() { liked_seeds.clone() } else { seed_artists.clone() };
+            let seeds = if seed_artists.is_empty() {
+                liked_seeds.clone()
+            } else {
+                seed_artists.clone()
+            };
             gather_unknown_artists(&client, &seeds, &taste, country, &mut pool).await;
             deezer_chart(&client, &mut pool).await;
         }
@@ -969,14 +1884,42 @@ pub async fn wave_generate(
                     genre: String::new(),
                     rank: 700_000,
                     source: "history".into(),
+                    kind: "known".into(),
                 });
             }
-            let favourite_seeds: Vec<String> = if seed_artists.is_empty() { liked_seeds.clone() } else { seed_artists.clone() };
+            let favourite_seeds: Vec<String> = if seed_artists.is_empty() {
+                liked_seeds.clone()
+            } else {
+                seed_artists.clone()
+            };
             gather_deezer_artists(&client, &favourite_seeds, 8, &mut pool).await;
             gather_itunes_artists(&client, &favourite_seeds, country, &mut pool).await;
         }
+        _ if character == "Всё подряд" => {
+            // 45 / 45 / 10 pools; `select_tracks` enforces the output quotas.
+            let mut seeds: Vec<String> = if seed_artists.is_empty() {
+                liked_seeds.clone()
+            } else {
+                seed_artists.clone()
+            };
+            if seeds.is_empty() {
+                seeds = liked_seeds.clone();
+            }
+            // Always use the full automatic taste profile; no per-playlist selection.
+            gather_favorite_top(&client, &seeds, country, &mut pool).await;
+            gather_related_top(&client, &seeds, country, &mut pool).await;
+            let recently = recently_played_keys(&profile);
+            known_library_candidates(&state, &history, &recently, &mut pool);
+            if pool.is_empty() {
+                deezer_chart(&client, &mut pool).await;
+            }
+        }
         _ => {
-            let seeds: Vec<String> = if seed_artists.is_empty() { liked_seeds.clone() } else { seed_artists.clone() };
+            let seeds: Vec<String> = if seed_artists.is_empty() {
+                liked_seeds.clone()
+            } else {
+                seed_artists.clone()
+            };
             gather_deezer_artists(&client, &seeds, 10, &mut pool).await;
             gather_itunes_artists(&client, &seeds, country, &mut pool).await;
             deezer_chart(&client, &mut pool).await;
@@ -986,24 +1929,53 @@ pub async fn wave_generate(
     // ---- Language / mood / activity fillers ----------------------------
     if language == "На русском" {
         gather_itunes_artists(&client, &liked_seeds, "ru", &mut pool).await;
-        gather_genre_queries(&client, &["русский рэп", "русская поп-музыка", "русский рок"], "ru", &mut pool).await;
+        gather_genre_queries(
+            &client,
+            &["русский рэп", "русская поп-музыка", "русский рок"],
+            "ru",
+            &mut pool,
+        )
+        .await;
     } else if language == "Иностранные" {
         gather_itunes_artists(&client, &liked_seeds, "us", &mut pool).await;
     } else if language == "Без слов" {
         gather_genre_queries(
             &client,
-            &["phonk", "lo-fi", "electronic", "ambient", "instrumental", "soundtrack"],
+            &[
+                "phonk",
+                "lo-fi",
+                "electronic",
+                "ambient",
+                "instrumental",
+                "soundtrack",
+            ],
             "us",
             &mut pool,
-        ).await;
+        )
+        .await;
     }
 
-    let energetic = filters.mood == "Бодрое" || filters.activity == "Тренируюсь" || filters.activity == "Вечеринка";
-    let calm = filters.mood == "Спокойное" || filters.activity == "Засыпаю" || filters.mood == "Грустное";
+    let energetic = filters.mood == "Бодрое"
+        || filters.activity == "Тренируюсь"
+        || filters.activity == "Вечеринка";
+    let calm =
+        filters.mood == "Спокойное" || filters.activity == "Засыпаю" || filters.mood == "Грустное";
     if energetic {
-        gather_genre_queries(&client, &["hip-hop hits", "trap", "phonk", "dance pop"], country, &mut pool).await;
+        gather_genre_queries(
+            &client,
+            &["hip-hop hits", "trap", "phonk", "dance pop"],
+            country,
+            &mut pool,
+        )
+        .await;
     } else if calm {
-        gather_genre_queries(&client, &["chill", "acoustic", "r&b", "lo-fi"], country, &mut pool).await;
+        gather_genre_queries(
+            &client,
+            &["chill", "acoustic", "r&b", "lo-fi"],
+            country,
+            &mut pool,
+        )
+        .await;
     }
 
     if pool.len() < want * 3 {
@@ -1022,30 +1994,51 @@ pub async fn wave_generate(
     excluded.extend(disliked_keys(&profile));
     excluded.extend(history.iter().cloned());
 
-    let ranked = filter_and_score(pool, &filters, &taste, &profile, seed.as_ref(), &character, &history, &excluded);
+    let ranked = filter_and_score(
+        pool,
+        &filters,
+        &taste,
+        &profile,
+        seed.as_ref(),
+        &character,
+        &history,
+        &excluded,
+    );
     let selected = if ranked.len() < want / 2 {
         // Last-resort popular chart (never random background junk).
         let mut fallback = Vec::new();
         deezer_chart(&client, &mut fallback).await;
-        filter_and_score(fallback, &filters, &taste, &profile, seed.as_ref(), &character, &history, &excluded)
+        filter_and_score(
+            fallback,
+            &filters,
+            &taste,
+            &profile,
+            seed.as_ref(),
+            &character,
+            &history,
+            &excluded,
+        )
     } else {
         ranked
     };
     let picked = select_tracks(selected, &character, want);
 
-    let tracks: Vec<Track> = picked.into_iter().map(|c| {
-        let artist = sanitize_id_part(&c.artist);
-        let title = sanitize_id_part(&c.title);
-        Track {
-            id: format!("spotify::{artist}::{title}"),
-            title: c.title.clone(),
-            artist: c.artist.clone(),
-            album: c.album.clone(),
-            cover: c.cover.clone(),
-            duration: c.duration,
-            playlist_item_id: None,
-        }
-    }).collect();
+    let tracks: Vec<Track> = picked
+        .into_iter()
+        .map(|c| {
+            let artist = sanitize_id_part(&c.artist);
+            let title = sanitize_id_part(&c.title);
+            Track {
+                id: format!("spotify::{artist}::{title}"),
+                title: c.title.clone(),
+                artist: c.artist.clone(),
+                album: c.album.clone(),
+                cover: c.cover.clone(),
+                duration: c.duration,
+                playlist_item_id: None,
+            }
+        })
+        .collect();
 
     Ok(tracks)
 }
@@ -1055,7 +2048,9 @@ pub async fn wave_generate(
 const MAX_RECENT: usize = 120;
 
 #[tauri::command]
-pub fn wave_profile(state: State<'_, AppState>) -> WaveProfile { load_profile(&state) }
+pub fn wave_profile(state: State<'_, AppState>) -> WaveProfile {
+    load_profile(&state)
+}
 
 #[tauri::command]
 pub fn wave_reset(state: State<'_, AppState>) -> Result<(), String> {
@@ -1071,11 +2066,65 @@ pub fn wave_set_filters(state: State<'_, AppState>, filters: WaveFilters) -> Res
     save_profile(&state, &p)
 }
 
+async fn sync_like_to_liked_playlist(state: &AppState, track_id: &str) -> Result<(), String> {
+    let track_id = track_id.trim();
+    if track_id.is_empty() {
+        return Ok(());
+    }
+    let liked_playlist_id = if let Some(lib) = state.get_cached_library() {
+        lib.playlists
+            .iter()
+            .find(|pl| {
+                let title = pl.title.trim().to_lowercase();
+                [
+                    "понравившиеся",
+                    "мне нравится",
+                    "liked videos",
+                    "liked music",
+                    "liked songs",
+                    "избранное",
+                    "favorites",
+                ]
+                .iter()
+                .any(|x| title.contains(x))
+            })
+            .map(|pl| pl.id.clone())
+    } else {
+        None
+    }
+    .unwrap_or_else(|| "LL".into());
+    // Best-effort quota/auth safe sync; local like is already durable.
+    let _ = crate::youtube::add_to_playlist(state, &liked_playlist_id, track_id).await;
+    Ok(())
+}
+
+async fn boost_related_artists(state: &AppState, artist: &str, p: &mut WaveProfile, akey: &str) {
+    let Some(id) = deezer_artist_id(&state.http, artist).await else {
+        return;
+    };
+    let related = deezer_related(&state.http, id, 12).await;
+    for (_, name) in related.into_iter().take(12) {
+        let rkey = artist_key(&name);
+        if rkey.is_empty() || rkey == akey {
+            continue;
+        }
+        *p.artist_weights.entry(rkey).or_insert(0.0) += 0.35;
+    }
+}
+
 #[tauri::command]
-pub fn wave_record(state: State<'_, AppState>, artist: String, title: String, kind: String, track_id: Option<String>) -> Result<(), String> {
+pub async fn wave_record(
+    state: State<'_, AppState>,
+    artist: String,
+    title: String,
+    kind: String,
+    track_id: Option<String>,
+) -> Result<(), String> {
     let artist = artist.trim().to_string();
     let title = title.trim().to_string();
-    if artist.is_empty() || title.is_empty() { return Ok(()); }
+    if artist.is_empty() || title.is_empty() {
+        return Ok(());
+    }
     let akey = artist_key(&artist);
     let tkey = norm_key(&artist, &title);
 
@@ -1087,29 +2136,97 @@ pub fn wave_record(state: State<'_, AppState>, artist: String, title: String, ki
     let mut p = load_profile(&state);
     match kind.as_str() {
         "like" => {
-            if !p.liked_artists.iter().any(|a| artist_key(a) == akey) { p.liked_artists.push(artist.clone()); }
-            if !p.liked_tracks.iter().any(|t| norm_key(&t.artist, &t.title) == tkey) {
-                p.liked_tracks.push(WaveTrackRef { artist: artist.clone(), title: title.clone() });
+            if !p.liked_artists.iter().any(|a| artist_key(a) == akey) {
+                p.liked_artists.push(artist.clone());
             }
-            p.disliked_tracks.retain(|t| norm_key(&t.artist, &t.title) != tkey);
+            if !p
+                .liked_tracks
+                .iter()
+                .any(|t| norm_key(&t.artist, &t.title) == tkey)
+            {
+                p.liked_tracks.push(WaveTrackRef {
+                    artist: artist.clone(),
+                    title: title.clone(),
+                });
+            }
+            p.disliked_tracks
+                .retain(|t| norm_key(&t.artist, &t.title) != tkey);
             p.disliked_artists.retain(|a| artist_key(a) != akey);
-            *p.artist_weights.entry(akey).or_insert(0.0) += 1.0;
+            *p.artist_weights.entry(akey.clone()).or_insert(0.0) += 1.0;
+            boost_related_artists(&state, &artist, &mut p, &akey).await;
         }
         "dislike" => {
-            if !p.disliked_artists.iter().any(|a| artist_key(a) == akey) { p.disliked_artists.push(artist.clone()); }
-            if !p.disliked_tracks.iter().any(|t| norm_key(&t.artist, &t.title) == tkey) {
-                p.disliked_tracks.push(WaveTrackRef { artist: artist.clone(), title: title.clone() });
+            if !p.disliked_artists.iter().any(|a| artist_key(a) == akey) {
+                p.disliked_artists.push(artist.clone());
             }
-            p.liked_tracks.retain(|t| norm_key(&t.artist, &t.title) != tkey);
-            *p.artist_weights.entry(akey).or_insert(0.0) -= 1.0;
+            if !p
+                .disliked_tracks
+                .iter()
+                .any(|t| norm_key(&t.artist, &t.title) == tkey)
+            {
+                p.disliked_tracks.push(WaveTrackRef {
+                    artist: artist.clone(),
+                    title: title.clone(),
+                });
+            }
+            p.liked_tracks
+                .retain(|t| norm_key(&t.artist, &t.title) != tkey);
+            p.liked_artists.retain(|a| artist_key(a) != akey);
+            *p.artist_weights.entry(akey).or_insert(0.0) -= 4.0; // strongly downweight artist + genre cluster
         }
-        "skip" => { *p.artist_weights.entry(akey).or_insert(0.0) -= 0.25; }
+        "skip" => {
+            *p.artist_weights.entry(akey).or_insert(0.0) -= 0.35;
+        } // moderate session/taste downweight
         _ => {
-            p.recently_played.retain(|x| norm_key(&x.artist, &x.title) != tkey);
-            p.recently_played.insert(0, WavePlayed { artist, title, at: crate::state::now_unix() });
+            p.recently_played
+                .retain(|x| norm_key(&x.artist, &x.title) != tkey);
+            p.recently_played.insert(
+                0,
+                WavePlayed {
+                    artist,
+                    title,
+                    at: crate::state::now_unix(),
+                },
+            );
             p.recently_played.truncate(MAX_RECENT);
         }
     }
-    let _ = track_id;
-    save_profile(&state, &p)
+    let track_id = track_id.unwrap_or_default();
+    save_profile(&state, &p)?;
+    if kind == "like" {
+        let _ = sync_like_to_liked_playlist(&state, &track_id).await;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mix_candidate(kind: &str, artist: &str, title: &str) -> Candidate {
+        Candidate { artist: artist.into(), title: title.into(), kind: kind.into(), rank: 500_000, source: "deezer".into(), ..Candidate::default() }
+    }
+
+    #[test]
+    fn default_wave_mix_is_45_45_10() {
+        let mut ranked = Vec::new();
+        for i in 0..12 { ranked.push(mix_candidate("favorite", &format!("fav{i}"), &format!("favorite song {i}"))); }
+        for i in 0..12 { ranked.push(mix_candidate("related", &format!("rel{i}"), &format!("related song {i}"))); }
+        for i in 0..8 { ranked.push(mix_candidate("known", &format!("known{i}"), &format!("known song {i}"))); }
+        let picked = select_tracks(ranked, "Всё подряд", 20);
+        let favorite = picked.iter().filter(|c| c.kind == "favorite").count();
+        let related = picked.iter().filter(|c| c.kind == "related").count();
+        let known = picked.iter().filter(|c| c.kind == "known").count();
+        assert_eq!((favorite, related, known), (9, 9, 2));
+        assert_eq!(favorite + related + known, 20);
+    }
+
+    #[test]
+    fn artist_matching_is_exact_not_substring_and_understands_feat() {
+        assert!(artist_name_matches("Kino", "kino"));
+        assert!(!artist_name_matches("Kino2", "kino"));
+        assert!(!artist_name_matches("Kinopoisk", "kino"));
+        assert!(artist_name_matches("A feat. B", "a"));
+        assert!(artist_name_matches("A, B", "b"));
+    }
 }
