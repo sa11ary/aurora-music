@@ -1,6 +1,6 @@
 import clsx from "clsx";
 import { motion } from "framer-motion";
-import { ListStart, Pause, Play, Trash2 } from "lucide-react";
+import { ListStart, Pause, Play, Plus, Trash2 } from "lucide-react";
 import { usePlayer } from "../state/PlayerContext";
 import { useWave } from "../state/WaveContext";
 import { useState } from "react";
@@ -109,7 +109,7 @@ export function TrackRow({
             {track.title}
           </div>
           <div className="mt-0.5 truncate text-[12px] leading-tight text-white/45">
-            {track.artist}
+            <button type="button" onClick={(e)=>{ e.stopPropagation(); window.dispatchEvent(new CustomEvent("aurora:navigate",{detail:{type:"artist",name:track.artist}})); }} className="cursor-pointer hover:text-white hover:underline">{track.artist}</button>
           </div>
         </div>
       </div>
@@ -149,6 +149,7 @@ export function TrackRow({
             className="liquid-glass absolute right-3 top-1/2 z-[9999] -translate-y-1/2 rounded-2xl p-1.5 shadow-[0_16px_48px_rgba(0,0,0,0.55)]"
             onClick={(e) => e.stopPropagation()}
           >
+            <button type="button" onClick={(e) => { e.stopPropagation(); window.dispatchEvent(new CustomEvent("aurora:open-add-playlist",{detail:{trackId:track.id}})); setMenuOpen(false); }} className="flex w-52 items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[12.5px] text-white/85 hover:bg-white/[0.08] hover:text-white"><Plus className="h-4 w-4 text-[#ff8fa6]" />Добавить в плейлист</button>
             <button type="button" onClick={(e) => { e.stopPropagation(); startWave("track"); }} className="flex w-52 items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[12.5px] text-white/85 hover:bg-white/[0.08] hover:text-white"><WaveIcon className="h-4 w-4 text-[#ff8fa6]" />Моя волна по треку</button>
             <button type="button" onClick={(e) => { e.stopPropagation(); startWave("artist"); }} className="flex w-52 items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[12.5px] text-white/85 hover:bg-white/[0.08] hover:text-white"><WaveIcon className="h-4 w-4 text-[#ff8fa6]" />Моя волна по артисту</button>
           </motion.div>

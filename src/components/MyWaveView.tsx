@@ -4,6 +4,7 @@ import { Heart, Pause, Play, RefreshCw, Repeat, ThumbsDown } from "lucide-react"
 import { usePlayer } from "../state/PlayerContext";
 import { useWave, CHARACTERS, MOODS, ACTIVITIES, LANGUAGES } from "../state/WaveContext";
 import { WaveCanvas } from "./WaveCanvas";
+import { AddToPlaylist } from "./AddToPlaylist";
 import { Cover } from "./Cover";
 
 function Chip({ active, onClick, children }: { active: boolean; onClick: () => void; children: React.ReactNode }) {
@@ -88,6 +89,7 @@ export function MyWaveView() {
 
             <div className="pointer-events-auto mt-3 flex items-center gap-2">
               <motion.button type="button" aria-label="Лайк" title="Лайк" onClick={wave.likeCurrent} whileTap={{ scale: 0.88 }} className="liquid-glass-inner flex h-11 w-11 items-center justify-center rounded-full text-white/80 hover:text-[#ff6f8d]"><Heart className="h-5 w-5" /></motion.button>
+              {track && <AddToPlaylist track={track} />}
               <motion.button type="button" aria-label="Не нравится / Пропустить" title="Не нравится" onClick={wave.dislikeCurrent} whileTap={{ scale: 0.88 }} className="liquid-glass-inner flex h-11 w-11 items-center justify-center rounded-full text-white/80 hover:text-red-300"><ThumbsDown className="h-5 w-5" /></motion.button>
               <motion.button type="button" aria-label="Встряхнуть волну" title="Встряхнуть волну" onClick={() => void wave.shake()} whileTap={{ scale: 0.88 }} className="liquid-glass-inner flex h-11 items-center gap-1.5 rounded-full px-4 text-[12.5px] font-semibold text-white/85 hover:text-white"><RefreshCw className={wave.loadingMore ? "h-4 w-4 animate-spin" : "h-4 w-4"} />Встряхнуть волну</motion.button>
             </div>
@@ -133,6 +135,7 @@ export function MyWaveView() {
                     <div className="truncate text-[11px] text-white/45">{t.artist}</div>
                   </button>
                   <button type="button" aria-label="Лайк" onClick={() => wave.likeRecent(t.artist, t.title)} className="flex h-7 w-7 items-center justify-center rounded-full text-white/55 hover:bg-white/[0.08] hover:text-[#ff6f8d]">❤️</button>
+                  <span className="group"><AddToPlaylist track={{ id: `spotify::${t.artist}::${t.title}`, title: t.title, artist: t.artist, album: "", cover: "", duration: 0 }} /></span>
                   <button type="button" aria-label="Повторный запуск" onClick={() => wave.replayRecent(t.artist, t.title)} className="flex h-7 w-7 items-center justify-center rounded-full text-white/55 hover:bg-white/[0.08] hover:text-white"><Repeat className="h-3.5 w-3.5" /></button>
                 </div>
               ))}

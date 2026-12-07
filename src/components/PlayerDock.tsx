@@ -1,4 +1,4 @@
-import { useState, type CSSProperties } from "react";
+import { useEffect, useState, type CSSProperties } from "react";
 import { motion } from "framer-motion";
 import {
   ListMusic,
@@ -25,6 +25,7 @@ import { AnimatePresence } from "framer-motion";
 import { formatTime } from "../lib/format";
 import { rgba } from "../lib/colors";
 import { Cover } from "./Cover";
+import { AddToPlaylist } from "./AddToPlaylist";
 import { Equalizer } from "./Equalizer";
 
 export function PlayerDock() {
@@ -32,6 +33,7 @@ export function PlayerDock() {
   const jam = useJam();
   const [eqOpen, setEqOpen] = useState(false);
   const [lyricsOpen, setLyricsOpen] = useState(false);
+  useEffect(() => { const open = () => setEqOpen(true); window.addEventListener("aurora:open-equalizer", open); return () => window.removeEventListener("aurora:open-equalizer", open); }, []);
   const { progress, duration } = usePlayerProgress();
   const [hovering, setHovering] = useState(false);
 
@@ -90,7 +92,9 @@ export function PlayerDock() {
                 {player.track?.title ?? "Ничего не играет"}
               </div>
               <div className="mt-1 truncate text-[11.5px] leading-tight text-white/42">
-                {player.track?.artist ?? "Выберите трек из библиотеки"}
+                {player.track?.artist ? (
+                  <button type="button" onClick={(e)=>{ e.stopPropagation(); window.dispatchEvent(new CustomEvent("aurora:navigate",{detail:{type:"artist",name:player.track?.artist}})); }} className="cursor-pointer truncate hover:text-white hover:underline">{player.track.artist}</button>
+                ) : "Выберите трек из библиотеки"}
               </div>
             </div>
           </div>
@@ -158,6 +162,7 @@ export function PlayerDock() {
           </div>
 
           <div className="flex w-[160px] items-center justify-end gap-1.5 xl:w-[250px]">
+            {player.track && <AddToPlaylist track={player.track} />}
             <DockButton label="Текст" onClick={() => setLyricsOpen((v) => !v)} active={lyricsOpen}>
                 <Mic2 className="h-[15px] w-[15px]" />
               </DockButton>

@@ -58,7 +58,7 @@ interface PlayerContextValue {
   playFrom: (queue: Track[], index: number, shuffleStart?: boolean) => void;
   playTrack: (track: Track, queue?: Track[]) => void;
   toggle: () => void;
-  next: () => void;
+  next: (crossfadeSecs?: number) => void;
   previous: () => void;
   seek: (seconds: number) => void;
   setVolume: (value: number) => void;
@@ -111,10 +111,18 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   toastRef.current = toast.push;
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const audioARef = useRef<HTMLAudioElement | null>(null);
+  const audioBRef = useRef<HTMLAudioElement | null>(null);
   const [audioEl, setAudioEl] = useState<HTMLAudioElement | null>(null);
+  const [audioBEl, setAudioBEl] = useState<HTMLAudioElement | null>(null);
   const resolvedRef = useRef(new Map<string, string>());
   const retryStreamRef = useRef<Set<string>>(new Set());
   const skippedTrackIds = useRef<Set<string>>(new Set()); // «Моя волна» silently skipped (session)
+  const recordedListeningRef = useRef<string | null>(null); // count once per track after 30s
+  // crossfade (smooth transitions 1–12s, saved `config.json`)
+  const crossfadeEnabledRef = useRef(false);
+  const crossfadeDurationRef = useRef(4);
+  const crossfadeStartedRef = useRef(false);
   const loadToken = useRef(0);
 
   const [track, setTrackState] = useState<Track | null>(null);
@@ -200,15 +208,63 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const waveMoreRef = useRef<(() => void) | null>(null);
 
   const endedRef = useRef<() => void>(() => {});
-  const nextRef = useRef<() => void>(() => {});
+  const nextRef = useRef<(crossfadeSecs?: number) => void>(() => {});
   const seekRef = useRef<(seconds: number) => void>(() => {});
 
+  function hasNextTrack(): boolean {
+    if (upNextRef.current.length > 0) return true;
+    const q = queueRef.current; if (q.length === 0) return false;
+    if (q.length === 1) return repeatRef.current !== "off";
+    return true;
+  }
+
+  const crossfadeTo = useCallback(async (nextTrack: Track, secs = 0.4) => {
+    const activeEl = audioRef.current ?? audioARef.current; if (!activeEl) return;
+    const wasA = activeEl === audioARef.current; const inactiveEl = (wasA ? audioBRef.current : audioARef.current) ?? audioBRef.current ?? audioARef.current; if (!inactiveEl) return;
+    const ctx = equalizerRef.current.audioContext; if (!ctx) return;
+    const gainActive = wasA ? equalizerRef.current.gainA : equalizerRef.current.gainB; const gainInactive = wasA ? equalizerRef.current.gainB : equalizerRef.current.gainA;
+    const token = ++loadToken.current; recordedListeningRef.current = null; const fade = Math.max(0.1, Math.min(12, secs || 0.4));
+    setLoading(true); setTrack(nextTrack); setProgress(0); setDuration(nextTrack.duration || 0); crossfadeStartedRef.current = true;
+
+    api.palette(nextTrack.cover).then((colors)=>{ if(loadToken.current===token && colors.length>0) setPalette(colors); }).catch(()=>undefined);
+    api.mediaMetadata({ title:nextTrack.title, artist:nextTrack.artist, album:nextTrack.album, cover:nextTrack.cover, durationMs:Math.round((nextTrack.duration||0)*1000) }).catch(()=>undefined);
+
+    try {
+      let path = resolvedRef.current.get(nextTrack.id);
+      if (!path) { path = await api.resolve(nextTrack.id); if (!isHttpUrl(path)) resolvedRef.current.set(nextTrack.id,path); }
+      if (token !== loadToken.current) return; const src = toAudioSrc(path);
+
+      inactiveEl.pause(); inactiveEl.src = src; inactiveEl.currentTime = 0; inactiveEl.volume = volumeRef.current; inactiveEl.crossOrigin = "anonymous";
+      // prepare inactive channel at 0, schedule active->0 + inactive->1 over `fade`
+      const t0 = ctx.currentTime; void ctx.resume().catch(()=>undefined);
+      if (gainActive) { gainActive.gain.cancelScheduledValues(t0); gainActive.gain.setValueAtTime(gainActive.gain.value,t0); gainActive.gain.linearRampToValueAtTime(0,t0+fade); }
+      if (gainInactive) { gainInactive.gain.cancelScheduledValues(t0); gainInactive.gain.setValueAtTime(0,t0); gainInactive.gain.linearRampToValueAtTime(1,t0+fade); }
+      await inactiveEl.play(); if (token !== loadToken.current) { inactiveEl.pause(); return; }
+      setLoading(false); setPlaying(true); setProgress(0);
+      audioRef.current = inactiveEl; // switch active channel at transition start (mixes in parallel)
+
+      window.setTimeout(() => {
+        if (loadToken.current !== token) return;
+        activeEl.pause(); activeEl.removeAttribute("src"); activeEl.load();
+        if (gainActive) { gainActive.gain.cancelScheduledValues(ctx.currentTime); gainActive.gain.value = 1; }
+        if (gainInactive) { gainInactive.gain.cancelScheduledValues(ctx.currentTime); gainInactive.gain.value = 1; }
+        crossfadeStartedRef.current = false;
+      }, fade * 1000);
+    } catch { setLoading(false); crossfadeStartedRef.current = false; /* silently continue */ }
+  }, [setDuration,setLoading,setPalette,setPlaying,setProgress,setTrack]);
+
   const loadAndPlay = useCallback(
-    async (nextTrack: Track) => {
+    async (nextTrack: Track, opts?: { crossfade?: number }) => {
       const audio = audioRef.current;
       if (!audio) return;
 
-      const token = ++loadToken.current;
+      // smooth transitions: dual-channel crossfade (fade out active + fade in inactive)
+      if (opts?.crossfade && opts.crossfade > 0 && audio.src && !audio.paused && equalizerRef.current.audioContext && (audioBRef.current || audioARef.current)) {
+        await crossfadeTo(nextTrack, opts.crossfade); return;
+      }
+
+      const token = ++loadToken.current; recordedListeningRef.current = null;
+      crossfadeStartedRef.current = false;
       audio.pause();
       setLoading(true);
       setPlaying(false);
@@ -347,10 +403,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
 
   // "Следующий трек" / auto-advance: strictly follow the current queue order.
   // When Shuffle is on, `queue` IS the Fisher-Yates shuffled queue (no random-on-the-fly).
-  const next = useCallback(() => {
+  const next = useCallback((crossfadeSecs?: number) => {
     const currentQueue = queueRef.current;
     const upNext = upNextRef.current;
-    if (upNext.length > 0) { const t = upNext[0]; upNextRef.current = upNext.slice(1); setUpNextQueueState(upNextRef.current); void loadAndPlay(t); return; }
+    const fade = crossfadeSecs ?? (crossfadeEnabledRef.current ? 0.4 : undefined); // manual «Следующий» micro-crossfade 0.4s; auto uses N
+    if (upNext.length > 0) { const t = upNext[0]; upNextRef.current = upNext.slice(1); setUpNextQueueState(upNextRef.current); void loadAndPlay(t, { crossfade: fade }); return; }
     if (currentQueue.length === 0) return;
     let target = indexRef.current + 1;
     if (target >= currentQueue.length) {
@@ -358,7 +415,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       target = 0;
     }
     setIndex(target);
-    void loadAndPlay(currentQueue[target]);
+    void loadAndPlay(currentQueue[target], { crossfade: fade });
   }, [loadAndPlay, setIndex]);
   nextRef.current = next;
 
@@ -410,6 +467,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     setVolumeState(clamped);
     localStorage.setItem("aurora.volume", String(clamped));
     if (audioRef.current) audioRef.current.volume = clamped;
+    if (audioARef.current) audioARef.current.volume = clamped;
+    if (audioBRef.current) audioBRef.current.volume = clamped;
   }, []);
 
   // Turn Shuffle ON: build a Fisher-Yates shuffled queue from the original order,
@@ -497,61 +556,42 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   };
 
   useEffect(() => {
-    const audio = new Audio();
-    audio.preload = "auto";
-    audio.crossOrigin = "anonymous";
-    setAudioEl(audio);
-    audio.volume = volumeRef.current;
-    audioRef.current = audio;
+    const audio = new Audio(); const audioB = new Audio(); // audioA + audioB crossfade channels
+    audio.preload = "auto"; audioB.preload = "auto"; audio.crossOrigin = "anonymous"; audioB.crossOrigin = "anonymous";
+    audio.volume = volumeRef.current; audioB.volume = volumeRef.current; audioB.pause();
+    setAudioEl(audio); setAudioBEl(audioB); audioRef.current = audio; audioARef.current = audio; audioBRef.current = audioB;
 
-    const onTime = () => {
-      setProgress(audio.currentTime || 0);
-    };
-    const onDuration = () => {
-      if (Number.isFinite(audio.duration) && audio.duration > 0) {
-        setDuration(audio.duration);
-      }
-    };
-    const onPlay = () => setPlaying(true);
-    const onPause = () => setPlaying(false);
-    const onEnded = () => endedRef.current();
-    const onError = () => {
-      if (!audio.src) return;
-      setLoading(false); setPlaying(false);
-      if (waveModeRef.current) return; // silently skip; `loadAndPlay` handles advance + no toast
+    const onTime = (event?: Event) => {
+      if (event?.target && event.target !== audioRef.current) return;
+      const active = audioRef.current ?? audio; const cur = active.currentTime || 0; setProgress(cur);
+      // listening stats: count a track once if it played >30 seconds
       const t = trackRef.current;
-      // cached stream link may have expired -> delete stream_cache entry + refetch fresh once
-      if (t && isHttpUrl(audio.src) && !retryStreamRef.current.has(t.id)) {
-        retryStreamRef.current.add(t.id);
-        void api.invalidateStream(t.id).catch(() => undefined);
-        resolvedRef.current.delete(t.id);
-        void loadAndPlay(t);
-        return;
+      if (t && cur >= 30 && recordedListeningRef.current !== t.id) {
+        recordedListeningRef.current = t.id; const d = new Date();
+        void api.recordListening({ artist:t.artist, title:t.title, trackId:t.id, month:`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}`, seconds:Math.max(30,Math.floor(cur)), wave:waveModeRef.current }).catch(()=>undefined);
       }
+      // trigger crossfade N seconds before end when enabled + next track available
+      const dur = active.duration || durationRef.current || 0; const remaining = dur > 0 ? dur - cur : Infinity;
+      if (crossfadeEnabledRef.current && !crossfadeStartedRef.current && dur > 1 && remaining > 0.05 && remaining <= crossfadeDurationRef.current && hasNextTrack()) {
+        crossfadeStartedRef.current = true; nextRef.current(crossfadeDurationRef.current); // `next` uses crossfade + matching fade
+      }
+    };
+    const onDuration = (event?: Event) => { if (event?.target && event.target !== audioRef.current) return; const active = audioRef.current ?? audio; if (Number.isFinite(active.duration) && active.duration > 0) setDuration(active.duration); };
+    const onPlay = (event?: Event) => { if (event?.target && event.target !== audioRef.current) return; setPlaying(true); };
+    const onPause = (event?: Event) => { if (event?.target && event.target !== audioRef.current) return; setPlaying(false); };
+    const onEnded = (event?: Event) => { if (event?.target && event.target !== audioRef.current) return; if (crossfadeStartedRef.current) return; endedRef.current(); };
+    const onError = (event?: Event) => {
+      const failed = (event?.target as HTMLAudioElement | null) ?? audio; if (!failed.src) return; if (event?.target && event.target !== audioRef.current) return;
+      setLoading(false); setPlaying(false);
+      if (waveModeRef.current) return;
+      const t = trackRef.current;
+      if (t && isHttpUrl(failed.src) && !retryStreamRef.current.has(t.id)) { retryStreamRef.current.add(t.id); void api.invalidateStream(t.id).catch(() => undefined); resolvedRef.current.delete(t.id); void loadAndPlay(t); return; }
       toastRef.current("Не удалось воспроизвести аудиофайл.", "error");
     };
 
-    audio.addEventListener("timeupdate", onTime);
-    audio.addEventListener("loadedmetadata", onDuration);
-    audio.addEventListener("durationchange", onDuration);
-    audio.addEventListener("play", onPlay);
-    audio.addEventListener("pause", onPause);
-    audio.addEventListener("ended", onEnded);
-    audio.addEventListener("error", onError);
-
-    return () => {
-      audio.pause();
-      audio.removeAttribute("src");
-      audio.load();
-      audio.removeEventListener("timeupdate", onTime);
-      audio.removeEventListener("loadedmetadata", onDuration);
-      audio.removeEventListener("durationchange", onDuration);
-      audio.removeEventListener("play", onPlay);
-      audio.removeEventListener("pause", onPause);
-      audio.removeEventListener("ended", onEnded);
-      audio.removeEventListener("error", onError);
-      if (audioRef.current === audio) audioRef.current = null;
-    };
+    for (const el of [audio, audioB]) { el.addEventListener("timeupdate", onTime); el.addEventListener("loadedmetadata", onDuration); el.addEventListener("durationchange", onDuration); el.addEventListener("play", onPlay); el.addEventListener("pause", onPause); el.addEventListener("ended", onEnded); el.addEventListener("error", onError); }
+    const cleanup = (el: HTMLAudioElement) => { el.pause(); el.removeAttribute("src"); el.load(); el.removeEventListener("timeupdate", onTime); el.removeEventListener("loadedmetadata", onDuration); el.removeEventListener("durationchange", onDuration); el.removeEventListener("play", onPlay); el.removeEventListener("pause", onPause); el.removeEventListener("ended", onEnded); el.removeEventListener("error", onError); };
+    return () => { cleanup(audio); cleanup(audioB); if (audioRef.current === audio || audioRef.current === audioB) audioRef.current = null; if (audioARef.current === audio) audioARef.current = null; if (audioBRef.current === audioB) audioBRef.current = null; };
   }, [setDuration, setPlaying, setProgress, setLoading]);
 
   useEffect(() => {
@@ -667,9 +707,16 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   }, [next, previous, seek, toggle]);
 
   const getAudio = useCallback(() => audioRef.current, []);
-  const setPlaybackRate = useCallback((rate: number) => { if (audioRef.current) audioRef.current.playbackRate = rate; }, []);
+  const setPlaybackRate = useCallback((rate: number) => { if (audioRef.current) audioRef.current.playbackRate = rate; if (audioBRef.current) audioBRef.current.playbackRate = rate; }, []);
 
-  const equalizer = useEqualizer(audioEl);
+  const equalizer = useEqualizer(audioEl, audioBEl); // audioA + audioB crossfade channels -> shared EQ + analyser
+  const equalizerRef = useRef(equalizer); equalizerRef.current = equalizer;
+
+  // load persisted `config.json` crossfade settings
+  useEffect(() => {
+    const load = () => void api.getCrossfade().then((c) => { crossfadeEnabledRef.current = !!c.crossfade; crossfadeDurationRef.current = Math.max(1, Math.min(12, c.crossfadeDuration || 4)); }).catch(() => undefined);
+    load(); window.addEventListener("aurora:crossfade-changed", load); return () => window.removeEventListener("aurora:crossfade-changed", load);
+  }, []);
 
   const appendQueue = useCallback((tracks: Track[]) => {
     if (tracks.length === 0) return;

@@ -29,12 +29,16 @@ const API_URL = "https://console.cloud.google.com/apis/library/youtube.googleapi
 
 export function SetupModal() {
   const { settingsOpen, setSettingsOpen, status, library, refresh, setStatus } = useLibrary();
+  // crossfade persisted `%APPDATA%...\config.json`
+  useEffect(() => { void api.getCrossfade().then((c)=>{ setCrossfadeState(!!c.crossfade); setCrossfadeDurationState(Math.max(1,Math.min(12,c.crossfadeDuration||4))); }).catch(()=>undefined); }, []);
   const toast = useToast();
 
   const [clientId, setClientId] = useState(status?.clientId ?? "");
   const [clientSecret, setClientSecret] = useState("");
   const [showSecret, setShowSecret] = useState(false);
   const [cookiesPath, setCookiesPath] = useState("");
+  const [crossfade, setCrossfadeState] = useState(false);
+  const [crossfadeDuration, setCrossfadeDurationState] = useState(4);
   const [saving, setSaving] = useState(false);
   const [loggingIn, setLoggingIn] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
@@ -519,6 +523,15 @@ export function SetupModal() {
                       Сохранить
                     </motion.button>
                   </div>
+                </div>
+
+                {/* Smooth transitions (crossfade) */}
+                <div className="liquid-glass-inner rounded-xl px-3.5 py-3">
+                  <label className="flex items-center justify-between gap-3 text-[12px] font-medium text-white/80">
+                    <span className="flex items-center gap-2"><input type="checkbox" checked={crossfade} onChange={(e) => { const v=e.target.checked; setCrossfadeState(v); void api.setCrossfade(v, crossfadeDuration).catch(()=>undefined); window.dispatchEvent(new Event("aurora:crossfade-changed")); }} className="h-4 w-4 accent-[#ff8fa6]" />Плавный переход (Кроссфейд)</span>
+                    <span className="tabular-nums text-white/55">{crossfadeDuration} сек</span>
+                  </label>
+                  <input type="range" min={1} max={12} step={1} value={crossfadeDuration} disabled={!crossfade} onChange={(e) => { const v=Math.max(1,Math.min(12,Number(e.target.value))); setCrossfadeDurationState(v); void api.setCrossfade(crossfade, v).catch(()=>undefined); window.dispatchEvent(new Event("aurora:crossfade-changed")); }} className="mt-2 w-full accent-[#ff8fa6] disabled:opacity-40" aria-label="Длительность кроссфейда" />
                 </div>
 
                 <div className="flex items-center gap-2.5 rounded-xl border border-white/[0.07] bg-white/[0.025] px-3.5 py-3">

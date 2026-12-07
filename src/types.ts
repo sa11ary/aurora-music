@@ -48,7 +48,9 @@ export type View =
   | { type: "search" }
   | { type: "liked" }
   | { type: "playlist"; id: string }
-  | { type: "releases" };
+  | { type: "releases" }
+  | { type: "artist"; name: string }
+  | { type: "stats" };
 
 export type Platform = "youtube" | "spotify";
 

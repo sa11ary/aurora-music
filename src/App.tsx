@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { listen } from "@tauri-apps/api/event";
 import { ToastProvider } from "./state/ToastContext";
@@ -7,6 +7,9 @@ import { PlayerProvider, usePlayer } from "./state/PlayerContext";
 import { JamProvider } from "./state/JamContext";
 import { WaveProvider } from "./state/WaveContext";
 import { MyWaveView } from "./components/MyWaveView";
+import { Spotlight } from "./components/Spotlight";
+import { ArtistView } from "./components/ArtistView";
+import { StatsView } from "./components/StatsView";
 import { JamPanel } from "./components/JamPanel";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { useToast } from "./state/ToastContext";
@@ -44,15 +47,14 @@ function Shell() {
   const player = usePlayer();
   const { library, settingsOpen, setSettingsOpen } = useLibrary();
   const [view, setView] = useState<View>({ type: "home" });
+  const [spotlightOpen, setSpotlightOpen] = useState(false);
+  const backRef = useRef<View[]>([]);
   const toast = useToast();
   // Pause infinite animations + reduce GPU work when window is hidden/unfocused.
   useDocumentHidden();
 
   const navigate = useCallback(
-    (next: View) => {
-      setView(next);
-      player.setQueueOpen(false);
-    },
+    (next: View) => { setView((cur)=>{ backRef.current.push(cur); return next; }); player.setQueueOpen(false); },
     [player],
   );
 
@@ -60,7 +62,7 @@ function Shell() {
     const onKeyDown = (event: KeyboardEvent) => {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
         event.preventDefault();
-        setView({ type: "search" });
+        setSpotlightOpen(true); // macOS Spotlight-style quick search
       }
       if ((event.ctrlKey || event.metaKey) && event.key === ",") {
         event.preventDefault();
@@ -75,7 +77,9 @@ function Shell() {
   useEffect(() => {
     const onNav = (e: Event) => { const detail = (e as CustomEvent<View>).detail; if (detail?.type) navigate(detail); };
     window.addEventListener("aurora:navigate", onNav as EventListener);
-    return () => window.removeEventListener("aurora:navigate", onNav as EventListener);
+    const onSpotlight = () => setSpotlightOpen(true); const onBack = () => setView(backRef.current.pop() ?? { type: "home" });
+    window.addEventListener("aurora:open-spotlight", onSpotlight); window.addEventListener("aurora:back", onBack);
+    return () => { window.removeEventListener("aurora:navigate", onNav as EventListener); window.removeEventListener("aurora:open-spotlight", onSpotlight); window.removeEventListener("aurora:back", onBack); };
   }, [navigate]);
 
   // Liquid Glass toasts: sync results + yt-dlp status.
@@ -125,6 +129,8 @@ function Shell() {
                 {view.type === "liked" && <LikedView />}
                 {view.type === "playlist" && <PlaylistView playlistId={view.id} />}
                 {view.type === "releases" && <NewReleasesView />}
+                {view.type === "artist" && <ArtistView name={view.name} />}
+                {view.type === "stats" && <StatsView />}
               </motion.div>
             </AnimatePresence>
           </div>
@@ -135,6 +141,7 @@ function Shell() {
       </div>
 
       {settingsOpen && <SetupModal />}
+      {spotlightOpen && <Spotlight onClose={() => setSpotlightOpen(false)} />}
       <JamPanel />
       <UpdateBanner />
     </div>

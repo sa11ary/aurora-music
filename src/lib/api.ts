@@ -16,6 +16,8 @@ export const api = {
   palette: (url: string) => invoke<RGB[]>("get_palette", { url }),
   clearCache: () => invoke<number>("clear_audio_cache"),
   invalidateStream: (videoId: string) => invoke<void>("invalidate_stream", { videoId }),
+  getCrossfade: () => invoke<{ crossfade: boolean; crossfadeDuration: number }>("get_crossfade"),
+  setCrossfade: (crossfade: boolean, crossfadeDuration: number) => invoke<void>("set_crossfade", { crossfade, crossfadeDuration }),
   mediaMetadata: (payload: {
     title: string;
     artist: string;
@@ -51,6 +53,11 @@ export const api = {
   getLyrics: (artist: string, title: string) => invoke<{ syncedLyrics?: string | null; plainLyrics?: string | null }>("get_lyrics", { artist, title }),
   installUpdate: (downloadUrl: string) => invoke<void>("install_update", { downloadUrl }),
   openUrl: (url: string) => invoke<void>("open_external", { url }),
+  localPlaylists: () => invoke<Playlist[]>("local_playlists"),
+  localCreatePlaylist: (title: string) => invoke<Playlist>("local_create_playlist", { title }),
+  localAddToPlaylist: (playlistId: string, track: Track) => invoke<void>("local_add_to_playlist", { playlistId, track }),
+  recordListening: (payload: { artist: string; title: string; trackId: string; month: string; seconds: number; wave: boolean }) => invoke<void>("record_listening", payload),
+  listeningStats: (month: string) => invoke<ListeningStats>("listening_stats", { month }),
   // «Моя волна» — бесплатный движок рекомендаций (без YouTube API квоты)
   waveGenerate: (filters: WaveFilters, seed: WaveSeed | null, count: number, exclude: string[]) =>
     invoke<Track[]>("wave_generate", { filters, seed, count, exclude }),
@@ -60,6 +67,13 @@ export const api = {
   waveReset: () => invoke<void>("wave_reset"),
   waveSetFilters: (filters: WaveFilters) => invoke<void>("wave_set_filters", { filters }),
 };
+
+export interface ListeningStats {
+  month: string; totalTracks: number; totalSeconds: number; totalMinutes: number;
+  topTrack: { artist: string; title: string; count: number } | null;
+  topArtists: { name: string; count: number; wave?: boolean }[];
+  vibe: { title: string; text: string; artist?: string; waveCount?: number };
+}
 
 export interface WaveFilters { character: string; mood: string; activity: string; language: string; }
 export interface WaveSeed { kind: "track" | "artist" | "none"; artist: string; title: string; trackId?: string; }

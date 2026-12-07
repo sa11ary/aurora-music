@@ -2,6 +2,7 @@ import { motion } from "framer-motion";
 import { Disc3 } from "lucide-react";
 import { useState } from "react";
 import {
+  BarChart3,
   Heart,
   Home,
   Library,
@@ -35,6 +36,7 @@ const NAV = [
   { id: "search", label: "Поиск", icon: Search },
   { id: "liked", label: "Мне нравится", icon: Heart },
   { id: "releases", label: "Новые релизы", icon: Disc3 },
+  { id: "stats", label: "Итоги месяца", icon: BarChart3 },
 ] as const;
 
 export function Sidebar({
@@ -52,6 +54,7 @@ export function Sidebar({
   return (
     <aside className="liquid-glass-soft flex h-full w-[248px] shrink-0 flex-col rounded-[22px] px-3 pb-3 pt-1">
       <PlatformSwitcher platform={platform} onChange={setPlatform} />
+      <button type="button" onClick={() => window.dispatchEvent(new Event("aurora:open-spotlight"))} className="liquid-glass-inner mt-2 flex w-full items-center gap-3 rounded-xl px-3 py-[9px] text-left text-[12.5px] font-medium text-white/55 transition-colors hover:text-white/85"><Search className="h-[16px] w-[16px] text-white/45" /><span>Поиск</span><span className="ml-auto rounded border border-white/10 px-1.5 py-0.5 text-[9px] text-white/35">Ctrl K</span></button>
       <nav className="mt-2 space-y-0.5">
         {NAV.map((item) => {
           const active = view.type === item.id;

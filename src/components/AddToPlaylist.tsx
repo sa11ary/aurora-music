@@ -17,11 +17,15 @@ export function AddToPlaylist({ track }: { track: Track }) {
   const [open, setOpen] = useState(false);
   const [creating, setCreating] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [localPlaylists, setLocalPlaylists] = useState<Playlist[]>([]);
   const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
 
-  const playlists: Playlist[] = (library?.playlists ?? []).filter((p) => p.id !== "LL" && !p.id.startsWith("spotify"));
+  const playlists: Playlist[] = (library?.playlists ?? []).filter((p) => p.id !== "LL" && !p.id.startsWith("spotify")); // YouTube own playlists
+  const allPlaylists: Playlist[] = [...playlists, ...localPlaylists]; // + local playlists
+
+  useEffect(() => { if (open) void api.localPlaylists().then(setLocalPlaylists).catch(() => undefined); }, [open]);
 
   const MENU_WIDTH = 240;
   const MENU_MAX_HEIGHT = 288;
@@ -41,6 +45,12 @@ export function AddToPlaylist({ track }: { track: Track }) {
   };
 
   useLayoutEffect(() => { if (open) place(); }, [open]);
+
+  // context-menu `+` / «Добавить в плейлист» triggers this instance for matching track
+  useEffect(() => {
+    const onOpen = (e: Event) => { const id=(e as CustomEvent<{trackId?:string}>).detail?.trackId; if(id && id!==track.id) return; setOpen(true); requestAnimationFrame(place); };
+    window.addEventListener("aurora:open-add-playlist", onOpen as EventListener); return () => window.removeEventListener("aurora:open-add-playlist", onOpen as EventListener);
+  }, [track.id]);
 
   useEffect(() => {
     if (!open) return;
@@ -66,14 +76,24 @@ export function AddToPlaylist({ track }: { track: Track }) {
     if (!playlist) { setCreating(true); setOpen(false); return; }
     setBusy(true);
     try {
-      // YouTube track -> videoId; Spotify track (`spotify::artist::title`) resolved on backend.
-      await api.addToPlaylist(playlist.id, track.id);
+      if (playlist.id.startsWith("local-")) {
+        await api.localAddToPlaylist(playlist.id, track); // instant local; no YouTube quota
+      } else {
+        // YouTube track -> videoId; Spotify/Deezer `spotify::artist::title` / wave resolved on backend.
+        await api.addToPlaylist(playlist.id, track.id); // `playlistItems.insert`
+      }
       toast.push(`Добавлено в «${playlist.title}»`, "success");
       setOpen(false);
       void refresh(true);
     } catch (e) {
       toast.push(typeof e === "string" ? e : "Не удалось добавить", "error");
     } finally { setBusy(false); }
+  };
+
+  const addLocal = async () => {
+    if (busy) return; setBusy(true);
+    try { const p = await api.localCreatePlaylist("Мой локальный плейлист"); await api.localAddToPlaylist(p.id, track); setLocalPlaylists(await api.localPlaylists()); toast.push(`Добавлено в «${p.title}»`, "success"); setOpen(false); }
+    catch { toast.push("Не удалось создать локальный плейлист", "error"); } finally { setBusy(false); }
   };
 
   const stop = (e: React.SyntheticEvent) => e.stopPropagation();
@@ -89,7 +109,7 @@ export function AddToPlaylist({ track }: { track: Track }) {
         onMouseDown={stop}
         onClick={(e) => { e.stopPropagation(); e.preventDefault(); setOpen((v) => { const next = !v; if (next) requestAnimationFrame(place); return next; }); }}
         onKeyDown={(e) => e.stopPropagation()}
-        className="flex h-7 w-7 items-center justify-center rounded-full border border-white/10 bg-white/[0.06] text-white/70 opacity-0 transition-opacity group-hover:opacity-100 hover:bg-white/[0.12] hover:text-white"
+        className="flex h-7 w-7 items-center justify-center rounded-full border border-white/10 bg-white/[0.06] text-white/70 opacity-90 transition-opacity hover:bg-white/[0.12] hover:text-white"
       >
         <Plus className="h-3.5 w-3.5" />
       </motion.button>
@@ -108,7 +128,7 @@ export function AddToPlaylist({ track }: { track: Track }) {
         >
           <div className="px-2 py-1.5 text-[10px] font-semibold uppercase tracking-[0.16em] text-white/35">Добавить в плейлист</div>
           {playlists.length === 0 && <div className="px-2 py-2 text-[11px] text-white/40">Нет своих плейлистов</div>}
-          {playlists.map((p) => (
+          {allPlaylists.map((p) => (
             <button
               key={p.id}
               type="button"
@@ -119,6 +139,7 @@ export function AddToPlaylist({ track }: { track: Track }) {
             >
               <ListMusic className="h-3.5 w-3.5 shrink-0 text-white/45" />
               <span className="truncate">{p.title}</span>
+              {p.id.startsWith("local-") && <span className="ml-auto text-[9px] text-white/30">local</span>}
             </button>
           ))}
           <div className="my-1 h-px bg-white/[0.06]" />
@@ -131,6 +152,7 @@ export function AddToPlaylist({ track }: { track: Track }) {
           >
             <Plus className="h-3.5 w-3.5" /> Новый плейлист
           </button>
+          <button type="button" disabled={busy} onMouseDown={stop} onClick={(e)=>{e.stopPropagation();void addLocal();}} className="flex w-full items-center gap-2 rounded-xl px-2 py-2 text-left text-[12px] font-semibold text-white/75 hover:bg-white/[0.08] disabled:opacity-50"><Plus className="h-3.5 w-3.5" /> Локальный плейлист</button>
         </motion.div>,
         document.body,
       )}

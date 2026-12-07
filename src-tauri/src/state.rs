@@ -45,7 +45,14 @@ pub struct AppConfig {
     pub supabase_anon_key: Option<String>,
     #[serde(default)]
     pub equalizer: EqualizerSettings,
+    /// Smooth transitions (crossfade) between tracks; duration in seconds (1–12, default 4).
+    #[serde(default)]
+    pub crossfade: bool,
+    #[serde(default = "default_crossfade_duration")]
+    pub crossfade_duration: i32,
 }
+
+fn default_crossfade_duration() -> i32 { 4 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", default)]

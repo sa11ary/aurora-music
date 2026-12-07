@@ -155,6 +155,69 @@ pub fn set_equalizer(state: State<'_, AppState>, equalizer: crate::state::Equali
     Ok(())
 }
 
+#[tauri::command]
+pub fn get_crossfade(state: State<'_, AppState>) -> serde_json::Value {
+    let cfg = state.snapshot_config();
+    let duration = if cfg.crossfade_duration <= 0 { 4 } else { cfg.crossfade_duration.clamp(1, 12) };
+    serde_json::json!({ "crossfade": cfg.crossfade, "crossfadeDuration": duration })
+}
+
+#[tauri::command]
+pub fn set_crossfade(state: State<'_, AppState>, crossfade: bool, crossfade_duration: i32) -> Result<(), String> {
+    let mut cfg = state.snapshot_config(); cfg.crossfade = crossfade; cfg.crossfade_duration = crossfade_duration.clamp(1, 12); state.save_config(&cfg)?; *state.config.lock().unwrap() = cfg; Ok(())
+}
+
+// ---- Local playlists (`%APPDATA%\com.aurora.music\local_playlists.json`) ----
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LocalPlaylist { pub id: String, pub title: String, pub description: String, pub cover: String, pub track_count: u32, pub tracks: Vec<Track> }
+
+fn local_playlists_path(state: &AppState) -> std::path::PathBuf { state.auth_path.with_file_name("local_playlists.json") }
+fn read_local_playlists(state:&AppState)->Vec<LocalPlaylist>{ std::fs::read_to_string(local_playlists_path(state)).ok().and_then(|r|serde_json::from_str(&r).ok()).unwrap_or_default() }
+fn write_local_playlists(state:&AppState,v:&[LocalPlaylist])->Result<(),String>{ let p=local_playlists_path(state); if let Some(parent)=p.parent(){let _=std::fs::create_dir_all(parent);} std::fs::write(p,serde_json::to_string_pretty(v).map_err(|e|e.to_string())?).map_err(|e|e.to_string()) }
+
+#[tauri::command]
+pub fn local_playlists(state:State<'_,AppState>)->Vec<Playlist>{ read_local_playlists(&state).into_iter().map(|p|Playlist{id:p.id,title:p.title,description:p.description,cover:p.cover,track_count:p.tracks.len() as u32}).collect() }
+
+#[tauri::command]
+pub fn local_create_playlist(state:State<'_,AppState>, title:String)->Result<Playlist,String>{
+    let mut all=read_local_playlists(&state); let nanos=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d|d.as_nanos()).unwrap_or(0); let id=format!("local-{nanos}");
+    let pl=LocalPlaylist{ id:id.clone(), title: if title.trim().is_empty(){"Мой плейлист".into()}else{title.trim().to_string()}, description:String::new(), cover:String::new(), track_count:0, tracks:Vec::new() };
+    let out=Playlist{id:pl.id.clone(),title:pl.title.clone(),description:pl.description.clone(),cover:pl.cover.clone(),track_count:0}; all.push(pl); write_local_playlists(&state,&all)?; Ok(out)
+}
+
+#[tauri::command]
+pub fn local_add_to_playlist(state:State<'_,AppState>, playlist_id:String, track:Track)->Result<(),String>{
+    let mut all=read_local_playlists(&state); let Some(pl)=all.iter_mut().find(|p|p.id==playlist_id) else { return Err("Локальный плейлист не найден".into()); };
+    if !pl.tracks.iter().any(|t|t.id==track.id){ pl.tracks.push(track); } pl.track_count=pl.tracks.len() as u32; write_local_playlists(&state,&all)
+}
+
+// ---- Listening stats (`listening_stats.json`) ----------------------------
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Default)]
+#[serde(rename_all="camelCase",default)]
+pub struct ListeningRecord { pub at:i64, pub month:String, pub artist:String, pub title:String, pub track_id:String, pub seconds:i32, pub wave:bool }
+
+fn listening_path(state:&AppState)->std::path::PathBuf{ state.auth_path.with_file_name("listening_stats.json") }
+fn read_listening(state:&AppState)->Vec<ListeningRecord>{ std::fs::read_to_string(listening_path(state)).ok().and_then(|r|serde_json::from_str(&r).ok()).unwrap_or_default() }
+
+#[tauri::command]
+pub fn record_listening(state:State<'_,AppState>, artist:String, title:String, track_id:String, month:String, seconds:i32, wave:bool)->Result<(),String>{
+    let mut v=read_listening(&state); v.push(ListeningRecord{ at:crate::state::now_unix(), month, artist, title, track_id, seconds: seconds.max(30), wave }); let p=listening_path(&state); if let Some(parent)=p.parent(){let _=std::fs::create_dir_all(parent);} std::fs::write(p,serde_json::to_string(&v).map_err(|e|e.to_string())?).map_err(|e|e.to_string())
+}
+
+#[tauri::command]
+pub fn listening_stats(state:State<'_,AppState>, month:String)->serde_json::Value{
+    let all=read_listening(&state); let recs:Vec<_>=all.into_iter().filter(|r|r.month==month).collect(); let total_tracks=recs.len(); let total_seconds:i64=recs.iter().map(|r|(r.seconds as i64).max(30)).sum();
+    let mut artist_counts:std::collections::HashMap<String,(i32,bool)>=std::collections::HashMap::new(); let mut track_counts:std::collections::HashMap<(String,String),i32>=std::collections::HashMap::new();
+    for r in &recs { let a=artist_counts.entry(r.artist.clone()).or_insert((0,false)); a.0+=1; a.1|=r.wave; *track_counts.entry((r.artist.clone(),r.title.clone())).or_insert(0)+=1; }
+    let mut top_artists:Vec<_>=artist_counts.iter().map(|(name,(count,wave))|serde_json::json!({"name":name,"count":count,"wave":wave})).collect(); top_artists.sort_by(|a,b|b["count"].as_i64().unwrap_or(0).cmp(&a["count"].as_i64().unwrap_or(0))); top_artists.truncate(5);
+    let mut top_tracks:Vec<_>=track_counts.iter().map(|((artist,title),count)|serde_json::json!({"artist":artist,"title":title,"count":count})).collect(); top_tracks.sort_by(|a,b|b["count"].as_i64().unwrap_or(0).cmp(&a["count"].as_i64().unwrap_or(0))); let top_track=top_tracks.first().cloned().unwrap_or(serde_json::Value::Null); 
+    let vibe=if top_artists.is_empty(){serde_json::json!({"title":"Вайб месяца в «Моей волне»","text":"Послушайте «Мою волну», чтобы собрать статистику."})}else{ let a=&top_artists[0]; serde_json::json!({"title":"Вайб месяца в «Моей волне»","text":format!("{} возвращается чаще всего; ваш месяц построен вокруг этого артиста.",a["name"].as_str().unwrap_or("")),"artist":a["name"],"waveCount":recs.iter().filter(|r|r.wave).count()}) };
+    serde_json::json!({ "month":month, "totalTracks":total_tracks, "totalSeconds":total_seconds, "totalMinutes":total_seconds/60, "topTrack":top_track, "topArtists":top_artists, "vibe":vibe })
+}
+
 /// On playback error from a cached stream link: delete `stream_cache.json` entry + refetch fresh.
 #[tauri::command]
 pub fn invalidate_stream(state: State<'_, AppState>, video_id: String) {

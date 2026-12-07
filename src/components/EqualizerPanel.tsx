@@ -1,13 +1,15 @@
+import { memo } from "react";
 import { motion } from "framer-motion";
 import { createPortal } from "react-dom";
 import { RotateCcw, SlidersHorizontal, X } from "lucide-react";
 import { usePlayer } from "../state/PlayerContext";
 import { EQ_LABELS } from "../lib/useEqualizer";
 
-export function EqualizerPanel({ onClose }: { onClose: () => void }) {
+function EqualizerPanelBase({ onClose }: { onClose: () => void }) {
   const player = usePlayer();
   const eq = player.equalizer;
-  const { settings, ready, setEnabled, setBand, setPreset, reset, presets } = eq;
+  const { settings, isReady, ready, setEnabled, setBand, setPreset, reset, presets } = eq;
+  const initialized = isReady ?? ready;
 
   const panel = (
     <motion.div key="eq-panel" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className="fixed inset-0 z-[150] flex items-center justify-center bg-black/55 px-6" style={{ pointerEvents: "auto" }} onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
@@ -29,7 +31,7 @@ export function EqualizerPanel({ onClose }: { onClose: () => void }) {
           </div>
         </div>
 
-        {!ready && <div className="mt-2 text-[10.5px] text-white/40">Web Audio инициализируется…</div>}
+        {!initialized && <div className="mt-2 text-[10.5px] text-white/40">Web Audio инициализируется…</div>}
 
         <div className="mt-4 flex items-end justify-between gap-1.5" style={{ height: 178 }}>
           {EQ_LABELS.map((label, i) => (
@@ -52,6 +54,8 @@ export function EqualizerPanel({ onClose }: { onClose: () => void }) {
 
   return createPortal(panel, document.body);
 }
+
+export const EqualizerPanel = memo(EqualizerPanelBase);
 
 function presetLabel(p: string): string {
   const map: Record<string, string> = {
