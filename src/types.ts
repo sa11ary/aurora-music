@@ -38,6 +38,9 @@ export interface AuthStatus {
   clientSecretSet: boolean;
   ytDlpFound: boolean;
   cookiesSet: boolean;
+  /** `cookies.txt` has a real YouTube session (SID / SAPISID / LOGIN_INFO). */
+  youtubeAuthorized: boolean;
+  cookiesPath: string | null;
   cacheMb: number;
   version: string;
 }

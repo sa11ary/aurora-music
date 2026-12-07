@@ -133,7 +133,10 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   // crossfade (smooth transitions 1–12s, saved `config.json`)
   const crossfadeEnabledRef = useRef(false);
   const crossfadeDurationRef = useRef(4);
-  const crossfadeStartedRef = useRef(false);
+  const isCrossfadingRef = useRef(false);
+  const activeChannelRef = useRef<"A" | "B">("A");
+  const fadeTimerRef = useRef<number | null>(null);
+  const prefetchTimerRef = useRef<number | null>(null);
   const loadToken = useRef(0);
 
   const [track, setTrackState] = useState<Track | null>(null);
@@ -233,13 +236,79 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     return true;
   }
 
-  const crossfadeTo = useCallback(async (nextTrack: Track, secs = 0.4) => {
+  /** Fully stop a channel so it cannot keep playing or emit `ended` in the background. */
+  const stopChannel = useCallback((el: HTMLAudioElement | null) => {
+    if (!el) return;
+    try {
+      el.pause();
+      el.currentTime = 0;
+      el.removeAttribute("src");
+      el.load();
+    } catch { /* ignore */ }
+  }, []);
+
+  const clearFadeTimer = useCallback(() => {
+    if (fadeTimerRef.current !== null) {
+      window.clearTimeout(fadeTimerRef.current);
+      fadeTimerRef.current = null;
+    }
+  }, []);
+
+  /** Exactly one gain is audible at rest: active = 1, other = 0. */
+  const resetGains = useCallback((active: "A" | "B") => {
+    const eq = equalizerRef.current;
+    if (!eq.audioContext) return;
+    const now = eq.audioContext.currentTime;
+    const pairs: Array<["A" | "B", GainNode | null]> = [["A", eq.gainA], ["B", eq.gainB]];
+    for (const [which, gain] of pairs) {
+      if (!gain) continue;
+      gain.gain.cancelScheduledValues(now);
+      gain.gain.setValueAtTime(which === active ? 1 : 0, now);
+    }
+  }, []);
+
+  /** Low-frequency lookahead: resolve ONLY the next track, 1.2 s after the current starts. */
+  const schedulePrefetch = useCallback((token: number) => {
+    if (prefetchTimerRef.current !== null) window.clearTimeout(prefetchTimerRef.current);
+    prefetchTimerRef.current = window.setTimeout(() => {
+      prefetchTimerRef.current = null;
+      if (token !== loadToken.current) return;
+      const upcoming = upNextRef.current[0] ?? queueRef.current[indexRef.current + 1];
+      if (!upcoming || upcoming.id === trackRef.current?.id) return;
+      if (resolvedRef.current.has(upcoming.id)) return;
+      // One yt-dlp request at a time — no parallel bursts that trigger YouTube bot checks.
+      void api.resolve(upcoming.id)
+        .then((value) => { if (!isHttpUrl(value)) resolvedRef.current.set(upcoming.id, value); })
+        .catch(() => undefined);
+    }, 1200);
+  }, []);
+
+  const crossfadeTo = useCallback(async (nextTrack: Track, secs = 4) => {
     const activeEl = audioRef.current ?? audioARef.current; if (!activeEl) return;
-    const wasA = activeEl === audioARef.current; const inactiveEl = (wasA ? audioBRef.current : audioARef.current) ?? audioBRef.current ?? audioARef.current; if (!inactiveEl) return;
-    const ctx = equalizerRef.current.audioContext; if (!ctx) return;
-    const gainActive = wasA ? equalizerRef.current.gainA : equalizerRef.current.gainB; const gainInactive = wasA ? equalizerRef.current.gainB : equalizerRef.current.gainA;
-    const token = ++loadToken.current; recordedListeningRef.current = null; seekedCurrentTrackRef.current = false; const fade = Math.max(0.1, Math.min(12, secs || 0.4));
-    setLoading(true); setTrack(nextTrack); setProgress(0); setDuration(nextTrack.duration || 0); crossfadeStartedRef.current = true;
+    const wasA = activeEl === audioARef.current;
+    const inactiveEl = wasA ? audioBRef.current : audioARef.current;
+    if (!inactiveEl) return;
+    const eq = equalizerRef.current;
+    const ctx = eq.audioContext; if (!ctx) return;
+    const gainActive = wasA ? eq.gainA : eq.gainB;
+    const gainInactive = wasA ? eq.gainB : eq.gainA;
+    const token = ++loadToken.current;
+    recordedListeningRef.current = null; seekedCurrentTrackRef.current = false;
+    const fade = Math.max(0.1, Math.min(12, secs || 4));
+    isCrossfadingRef.current = true;
+    clearFadeTimer();
+
+    // Switch the single source of truth immediately: only the NEW channel may
+    // update `progress` / `duration` from now on. Reset the timer to 0 right away.
+    audioRef.current = inactiveEl;
+    activeChannelRef.current = wasA ? "B" : "A";
+    setLoading(true); setTrack(nextTrack); setProgress(0); setDuration(nextTrack.duration || 0);
+
+    // New channel starts silent; the old one keeps its current gain until the fade.
+    if (gainInactive) {
+      gainInactive.gain.cancelScheduledValues(ctx.currentTime);
+      gainInactive.gain.setValueAtTime(0, ctx.currentTime);
+    }
 
     api.palette(nextTrack.cover).then((colors)=>{ if(loadToken.current===token && colors.length>0) setPalette(colors); }).catch(()=>undefined);
     api.mediaMetadata({ title:nextTrack.title, artist:nextTrack.artist, album:nextTrack.album, cover:nextTrack.cover, durationMs:Math.round((nextTrack.duration||0)*1000) }).catch(()=>undefined);
@@ -247,26 +316,48 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     try {
       let path = resolvedRef.current.get(nextTrack.id);
       if (!path) { path = await api.resolve(nextTrack.id); if (!isHttpUrl(path)) resolvedRef.current.set(nextTrack.id,path); }
-      if (token !== loadToken.current) return; const src = toAudioSrc(path);
+      if (token !== loadToken.current) return;
+      const src = toAudioSrc(path);
 
-      inactiveEl.pause(); inactiveEl.src = src; inactiveEl.currentTime = 0; inactiveEl.volume = volumeRef.current; inactiveEl.crossOrigin = "anonymous";
-      // prepare inactive channel at 0, schedule active->0 + inactive->1 over `fade`
-      const t0 = ctx.currentTime; void ctx.resume().catch(()=>undefined);
-      if (gainActive) { gainActive.gain.cancelScheduledValues(t0); gainActive.gain.setValueAtTime(gainActive.gain.value,t0); gainActive.gain.linearRampToValueAtTime(0,t0+fade); }
-      if (gainInactive) { gainInactive.gain.cancelScheduledValues(t0); gainInactive.gain.setValueAtTime(0,t0); gainInactive.gain.linearRampToValueAtTime(1,t0+fade); }
-      await inactiveEl.play(); if (token !== loadToken.current) { inactiveEl.pause(); return; }
+      inactiveEl.pause(); inactiveEl.src = src; inactiveEl.currentTime = 0;
+      inactiveEl.volume = volumeRef.current; inactiveEl.crossOrigin = "anonymous";
+      await inactiveEl.play();
+      if (token !== loadToken.current) { inactiveEl.pause(); return; }
+
+      const t0 = ctx.currentTime;
+      void ctx.resume().catch(()=>undefined);
+      if (gainActive) {
+        gainActive.gain.cancelScheduledValues(t0);
+        gainActive.gain.setValueAtTime(gainActive.gain.value, t0);
+        gainActive.gain.linearRampToValueAtTime(0, t0 + fade);
+      }
+      if (gainInactive) {
+        gainInactive.gain.cancelScheduledValues(t0);
+        gainInactive.gain.setValueAtTime(0, t0);
+        gainInactive.gain.linearRampToValueAtTime(1, t0 + fade);
+      }
       setLoading(false); setPlaying(true); setProgress(0);
-      audioRef.current = inactiveEl; // switch active channel at transition start (mixes in parallel)
+      schedulePrefetch(token);
 
-      window.setTimeout(() => {
+      fadeTimerRef.current = window.setTimeout(() => {
+        fadeTimerRef.current = null;
         if (loadToken.current !== token) return;
-        activeEl.pause(); activeEl.removeAttribute("src"); activeEl.load();
-        if (gainActive) { gainActive.gain.cancelScheduledValues(ctx.currentTime); gainActive.gain.value = 1; }
-        if (gainInactive) { gainInactive.gain.cancelScheduledValues(ctx.currentTime); gainInactive.gain.value = 1; }
-        crossfadeStartedRef.current = false;
+        // Hard-stop the old channel: no background audio, no phantom `ended`.
+        stopChannel(activeEl);
+        resetGains(activeChannelRef.current);
+        isCrossfadingRef.current = false;
       }, fade * 1000);
-    } catch { setLoading(false); crossfadeStartedRef.current = false; /* silently continue */ }
-  }, [setDuration,setLoading,setPalette,setPlaying,setProgress,setTrack]);
+    } catch {
+      if (token !== loadToken.current) return;
+      // Roll back to the channel that was already playing.
+      audioRef.current = activeEl;
+      activeChannelRef.current = wasA ? "A" : "B";
+      stopChannel(inactiveEl);
+      resetGains(activeChannelRef.current);
+      isCrossfadingRef.current = false;
+      setLoading(false);
+    }
+  }, [setDuration,setLoading,setPalette,setPlaying,setProgress,setTrack,clearFadeTimer,stopChannel,resetGains,schedulePrefetch]);
 
   const loadAndPlay = useCallback(
     async (nextTrack: Track, opts?: { crossfade?: number }) => {
@@ -274,13 +365,23 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       if (!audio) return;
 
       // smooth transitions: dual-channel crossfade (fade out active + fade in inactive)
-      if (opts?.crossfade && opts.crossfade > 0 && audio.src && !audio.paused && equalizerRef.current.audioContext && (audioBRef.current || audioARef.current)) {
-        await crossfadeTo(nextTrack, opts.crossfade); return;
+      const curDur = (Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : durationRef.current) || 0;
+      const fadeSecs = (opts?.crossfade && opts.crossfade > 0) ? opts.crossfade : 0;
+      const canFade = Boolean(opts?.crossfade && opts.crossfade > 0 && curDur > (opts.crossfade || 0) * 2);
+      if (canFade && fadeSecs > 0 && audio.src && !audio.paused && equalizerRef.current.audioContext && (audioBRef.current || audioARef.current)) {
+        await crossfadeTo(nextTrack, opts!.crossfade); return;
       }
 
       const token = ++loadToken.current; recordedListeningRef.current = null; seekedCurrentTrackRef.current = false;
-      crossfadeStartedRef.current = false;
+      // Manual switch / hard transition: stop any fade and fully silence the other channel first.
+      clearFadeTimer();
+      isCrossfadingRef.current = false;
+      const wasA = audio === audioARef.current;
+      activeChannelRef.current = wasA ? "A" : "B";
+      stopChannel(wasA ? audioBRef.current : audioARef.current);
+      resetGains(activeChannelRef.current);
       audio.pause();
+      audio.currentTime = 0;
       setLoading(true);
       setPlaying(false);
       setTrack(nextTrack);
@@ -328,23 +429,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         }
         setLoading(false);
         setPlaying(true);
+        setProgress(0);
         retryStreamRef.current.delete(nextTrack.id);
 
-        // Lookahead prefetch: next 2 tracks (upNext + queue/wave), max 2 parallel, non-blocking.
-        void (async () => {
-          const currentQueue = queueRef.current;
-          const currentIndex = indexRef.current;
-          const picked: Track[] = [];
-          const push = (t: Track | undefined | null) => {
-            if (!t || t.id === nextTrack.id || picked.length >= 2) return;
-            if (picked.some((x) => x.id === t.id)) return;
-            if (resolvedRef.current.has(t.id)) return;
-            picked.push(t);
-          };
-          for (const t of upNextRef.current) { if (picked.length >= 2) break; push(t); }
-          for (let k = 1; k < currentQueue.length && picked.length < 2; k++) push(currentQueue[(currentIndex + k) % currentQueue.length]);
-          await Promise.allSettled(picked.slice(0, 2).map((t) => api.resolve(t.id).then((value) => { if (!isHttpUrl(value)) resolvedRef.current.set(t.id, value); }).catch(() => undefined)));
-        })();
+        // Lookahead prefetch: exactly ONE next track, 1.2 s after this one starts.
+        schedulePrefetch(token);
       } catch (error) {
         if (token !== loadToken.current) return;
         setLoading(false); setPlaying(false);
@@ -365,12 +454,22 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
           void waveMoreRef.current?.(); return; // ask wave engine for more; never toast
         }
 
-        const msg = humanizeError(errorMessage(error));
+        const raw = errorMessage(error);
+        if (raw.includes("NEED_COOKIES")) {
+          // 18+ / bot check without cookies.txt — one tidy prompt, not a raw yt-dlp dump.
+          toastRef.current(
+            "Трек недоступен без входа в YouTube (18+). Авторизуйтесь в Настройках",
+            "error",
+            { label: "Настройки", onClick: () => window.dispatchEvent(new Event("aurora:open-settings")) },
+          );
+          return;
+        }
+        const msg = humanizeError(raw);
         if (/Не найдено на YouTube|Не удалось получить аудио|timeout/.test(msg)) { skippedTrackIds.current.add(nextTrack.id); return; }
         toastRef.current(msg, "error");
       }
     },
-    [setDuration, setLoading, setPalette, setPlaying, setProgress, setTrack, setQueue, setIndex],
+    [setDuration, setLoading, setPalette, setPlaying, setProgress, setTrack, setQueue, setIndex, crossfadeTo, clearFadeTimer, resetGains, schedulePrefetch],
   );
 
   const playFrom = useCallback(
@@ -465,10 +564,18 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       if (audio && Number.isFinite(clamped)) {
         audio.currentTime = clamped;
       }
+      // Manual seek during a fade: finish it immediately so the old channel is silent.
+      if (isCrossfadingRef.current) {
+        clearFadeTimer();
+        const channel = activeChannelRef.current;
+        stopChannel(channel === "A" ? audioBRef.current : audioARef.current);
+        resetGains(channel);
+        isCrossfadingRef.current = false;
+      }
       setProgress(clamped);
       api.mediaProgress(Math.round(clamped * 1000)).catch(() => undefined);
     },
-    [setProgress],
+    [setProgress, clearFadeTimer, stopChannel, resetGains],
   );
   seekRef.current = seek;
 
@@ -619,7 +726,12 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
 
     const onTime = (event?: Event) => {
       if (event?.target && event.target !== audioRef.current) return;
-      const active = audioRef.current ?? audio; const cur = active.currentTime || 0; setProgress(cur);
+      const active = audioRef.current ?? audio;
+      const raw = active.currentTime || 0;
+      // Never show `currentTime` past the real duration (`5:00 из 3:00`).
+      const known = Number.isFinite(active.duration) && active.duration > 0 ? active.duration : durationRef.current;
+      const cur = known > 0 ? Math.min(raw, known) : raw;
+      setProgress(cur);
       // listening stats: count a track once if it played >30 seconds
       const t = trackRef.current;
       if (t && cur >= 30 && recordedListeningRef.current !== t.id) {
@@ -628,14 +740,21 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       }
       // trigger crossfade N seconds before end when enabled + next track available
       const dur = active.duration || durationRef.current || 0; const remaining = dur > 0 ? dur - cur : Infinity;
-      if (crossfadeEnabledRef.current && !crossfadeStartedRef.current && dur > 1 && remaining > 0.05 && remaining <= crossfadeDurationRef.current && hasNextTrack()) {
-        crossfadeStartedRef.current = true; nextRef.current(crossfadeDurationRef.current); // `next` uses crossfade + matching fade
+      if (crossfadeEnabledRef.current && !isCrossfadingRef.current && dur > crossfadeDurationRef.current * 2 && remaining > 0.05 && remaining <= crossfadeDurationRef.current && hasNextTrack()) {
+        isCrossfadingRef.current = true; nextRef.current(crossfadeDurationRef.current); // `next` uses crossfade + matching fade
       }
     };
-    const onDuration = (event?: Event) => { if (event?.target && event.target !== audioRef.current) return; const active = audioRef.current ?? audio; if (Number.isFinite(active.duration) && active.duration > 0) setDuration(active.duration); };
+    const onDuration = (event?: Event) => {
+      if (event?.target && event.target !== audioRef.current) return;
+      const active = audioRef.current ?? audio;
+      if (Number.isFinite(active.duration) && active.duration > 0) {
+        setDuration(active.duration);
+        if (progressRef.current > active.duration) setProgress(active.duration);
+      }
+    };
     const onPlay = (event?: Event) => { if (event?.target && event.target !== audioRef.current) return; setPlaying(true); };
     const onPause = (event?: Event) => { if (event?.target && event.target !== audioRef.current) return; setPlaying(false); };
-    const onEnded = (event?: Event) => { if (event?.target && event.target !== audioRef.current) return; if (crossfadeStartedRef.current) return; endedRef.current(); };
+    const onEnded = (event?: Event) => { if (event?.target && event.target !== audioRef.current) return; if (isCrossfadingRef.current) return; endedRef.current(); };
     const onError = (event?: Event) => {
       const failed = (event?.target as HTMLAudioElement | null) ?? audio; if (!failed.src) return; if (event?.target && event.target !== audioRef.current) return;
       setLoading(false); setPlaying(false);

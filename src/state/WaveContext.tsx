@@ -14,14 +14,6 @@ export const DEFAULT_FILTERS: WaveFilters = { character: "Всё подряд", 
 
 function trackKey(t: { artist: string; title: string }): string { return `${t.artist}::${t.title}`.toLowerCase().trim(); }
 
-/** Hot pool: prefetch up to `count` upcoming tracks, `parallel` at a time. */
-async function prefetchWave(tracks: { id: string }[], count = 3, parallel = 2): Promise<void> {
-  const picks = tracks.slice(1, 1 + count); // next `count` after currently playing
-  for (let i = 0; i < picks.length; i += parallel) {
-    await Promise.allSettled(picks.slice(i, i + parallel).map((t) => api.resolve(t.id).catch(() => undefined)));
-  }
-}
-
 // mood -> two colors
 const MOOD_COLORS: Record<string, [string, string]> = {
   "Бодрое": ["#ff5c5c", "#ff9f43"],   // red/orange
@@ -91,8 +83,6 @@ export function WaveProvider({ children }: { children: ReactNode }) {
       const fresh = more.filter((t) => !existing.has(trackKey(t)));
       if (fresh.length > 0) {
         appendQueue(fresh);
-        // hot pool: prefetch next 3 (15s rule: seamless transition), max 2 parallel
-        void prefetchWave([{ id: "" }, ...fresh], 3, 2);
       }
     } catch { /* keep playing; next trigger retries */ }
     finally { loadingMoreRef.current = false; setLoadingMore(false); }
@@ -132,7 +122,7 @@ export function WaveProvider({ children }: { children: ReactNode }) {
     lastRecordedRef.current = null;
     try {
       const tracks = await api.waveGenerate(filtersRef.current, s, 24, []);
-      if (tracks.length > 0) { player.playFrom(tracks, 0); void prefetchWave(tracks, 3, 2); } // hot pool: next 3, max 2 parallel
+      if (tracks.length > 0) { player.playFrom(tracks, 0); }
     } catch { /* silently skip in Моя волна; no `Не найдено на YouTube` / `Не удалось получить аудио` */ }
     finally { adjustingRef.current = false; setAdjusting(false); }
   }, [player]);

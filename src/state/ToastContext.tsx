@@ -12,14 +12,20 @@ import { AlertCircle, CheckCircle2, Info } from "lucide-react";
 
 type ToastKind = "error" | "success" | "info";
 
+export interface ToastAction {
+  label: string;
+  onClick: () => void;
+}
+
 interface ToastItem {
   id: number;
   message: string;
   kind: ToastKind;
+  action?: ToastAction;
 }
 
 interface ToastApi {
-  push: (message: string, kind?: ToastKind) => void;
+  push: (message: string, kind?: ToastKind, action?: ToastAction) => void;
 }
 
 const ToastContext = createContext<ToastApi | null>(null);
@@ -28,13 +34,13 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const counter = useRef(0);
 
-  const push = useCallback((message: string, kind: ToastKind = "error") => {
+  const push = useCallback((message: string, kind: ToastKind = "error", action?: ToastAction) => {
     counter.current += 1;
     const id = counter.current;
-    setToasts((current) => [...current.slice(-2), { id, message, kind }]);
+    setToasts((current) => [...current.slice(-2), { id, message, kind, action }]);
     window.setTimeout(() => {
       setToasts((current) => current.filter((toast) => toast.id !== id));
-    }, 6500);
+    }, action ? 10000 : 6500);
   }, []);
 
   const value = useMemo(() => ({ push }), [push]);
@@ -61,7 +67,19 @@ export function ToastProvider({ children }: { children: ReactNode }) {
               ) : (
                 <Info className="mt-0.5 h-4 w-4 shrink-0 text-sky-400" />
               )}
-              <span className="select-text">{toast.message}</span>
+              <span className="select-text flex-1">{toast.message}</span>
+              {toast.action && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    toast.action?.onClick();
+                    setToasts((current) => current.filter((item) => item.id !== toast.id));
+                  }}
+                  className="shrink-0 self-center rounded-full border border-white/15 bg-white/[0.07] px-2.5 py-1 text-[11px] font-semibold text-white/85 transition-colors hover:bg-white/[0.14]"
+                >
+                  {toast.action.label}
+                </button>
+              )}
             </motion.div>
           ))}
         </AnimatePresence>

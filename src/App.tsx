@@ -80,8 +80,10 @@ function Shell() {
     window.addEventListener("aurora:navigate", onNav as EventListener);
     const onSpotlight = () => setSpotlightOpen(true); const onBack = () => setView(backRef.current.pop() ?? { type: "home" });
     window.addEventListener("aurora:open-spotlight", onSpotlight); window.addEventListener("aurora:back", onBack);
-    return () => { window.removeEventListener("aurora:navigate", onNav as EventListener); window.removeEventListener("aurora:open-spotlight", onSpotlight); window.removeEventListener("aurora:back", onBack); };
-  }, [navigate]);
+    const onOpenSettings = () => setSettingsOpen(true);
+    window.addEventListener("aurora:open-settings", onOpenSettings);
+    return () => { window.removeEventListener("aurora:navigate", onNav as EventListener); window.removeEventListener("aurora:open-spotlight", onSpotlight); window.removeEventListener("aurora:back", onBack); window.removeEventListener("aurora:open-settings", onOpenSettings); };
+  }, [navigate, setSettingsOpen]);
 
   // Liquid Glass toasts: sync results + yt-dlp status.
   useEffect(() => {

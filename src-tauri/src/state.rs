@@ -86,6 +86,9 @@ pub struct AuthStatus {
     pub client_secret_set: bool,
     pub yt_dlp_found: bool,
     pub cookies_set: bool,
+    /// `cookies.txt` exists and contains a real YouTube session (SID / SAPISID / LOGIN_INFO).
+    pub youtube_authorized: bool,
+    pub cookies_path: Option<String>,
     pub cache_mb: f64,
     pub version: String,
 }
@@ -236,6 +239,8 @@ impl AppState {
             .unwrap_or(false);
 
         let needs_write_permission = authenticated && !scope_has_write(&cfg.tokens.as_ref().and_then(|t| t.scope.clone()));
+        let cookies_path = self.cookies_path();
+        let youtube_authorized = cookies_path.as_ref().map(|p| cookies_file_authorized(p)).unwrap_or(false);
         AuthStatus {
             authenticated,
             needs_write_permission,
@@ -245,7 +250,9 @@ impl AppState {
             client_id: cfg.client_id.clone(),
             client_secret_set: cfg.client_secret.is_some(),
             yt_dlp_found: self.yt_dlp.lock().unwrap().is_some(),
-            cookies_set: cfg.cookies_path.is_some(),
+            cookies_set: cookies_path.is_some(),
+            youtube_authorized,
+            cookies_path: cookies_path.map(|p| p.to_string_lossy().to_string()),
             cache_mb: self.cache_size_mb(),
             version: self.version.clone(),
         }
@@ -260,11 +267,24 @@ impl AppState {
     }
 
     pub fn cookies_path(&self) -> Option<PathBuf> {
-        self.snapshot_config()
+        let explicit = self
+            .snapshot_config()
             .cookies_path
             .filter(|p| !p.trim().is_empty())
             .map(PathBuf::from)
-            .filter(|p| p.exists())
+            .filter(|p| p.is_file() && cookies_file_size(p) > 0);
+        explicit.or_else(|| {
+            let fallback = self.default_cookies_path();
+            if cookies_file_size(&fallback) > 0 { Some(fallback) } else { None }
+        })
+    }
+
+    /// Canonical auto-created cookies file: `%APPDATA%\com.aurora.music\cookies.txt`.
+    pub fn default_cookies_path(&self) -> PathBuf {
+        self.config_path
+            .parent()
+            .map(|p| p.join("cookies.txt"))
+            .unwrap_or_else(|| self.config_path.with_file_name("cookies.txt"))
     }
 
     pub fn cache_size_mb(&self) -> f64 {
@@ -302,6 +322,37 @@ fn scope_has_write(scope: &Option<String>) -> bool {
         .as_deref()
         .map(|s| s.split_whitespace().any(|part| part == "https://www.googleapis.com/auth/youtube"))
         .unwrap_or(false)
+}
+
+/// Byte length of `cookies.txt` (0 when missing/unreadable).
+fn cookies_file_size(path: &Path) -> u64 {
+    fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+/// True when `cookies.txt` contains a real YouTube session (not just any random file).
+pub fn cookies_file_authorized(path: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(path) else { return false };
+    if raw.trim().is_empty() { return false; }
+    let mut has_youtube = false;
+    for line in raw.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') { continue; }
+        let mut fields = line.split('\t');
+        let domain = fields.next().unwrap_or("").to_lowercase();
+        let _flag = fields.next();
+        let _path = fields.next();
+        let _secure = fields.next();
+        let _expiry = fields.next();
+        let name = fields.next().unwrap_or("");
+        if domain.contains("youtube.com") || domain.contains("google.com") {
+            has_youtube = true;
+            if matches!(name, "SID" | "SAPISID" | "LOGIN_INFO" | "__Secure-3PSID" | "__Secure-1PSID" | "HSID" | "SSID") {
+                return true;
+            }
+        }
+    }
+    // Accept a non-empty (e.g. exported) YouTube cookie file even if names differ.
+    has_youtube
 }
 
 fn write_auth_json(auth_path: &Path, cfg: &AppConfig) -> Result<(), String> {

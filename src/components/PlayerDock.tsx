@@ -44,7 +44,9 @@ export function PlayerDock() {
   const hasTrack = Boolean(player.track);
   const accent = player.palette[0] ?? [255, 55, 95];
   const total = duration || player.track?.duration || 0;
-  const percent = total > 0 ? Math.min(100, (progress / total) * 100) : 0;
+  // Never render `5:00 из 3:00` while the fade swaps channels.
+  const shown = total > 0 ? Math.min(progress, total) : progress;
+  const percent = total > 0 ? Math.min(100, (shown / total) * 100) : 0;
 
   return (
     <div className="pointer-events-none absolute inset-x-3 bottom-3 z-40">
@@ -152,7 +154,7 @@ export function PlayerDock() {
 
             <div className="flex w-full max-w-[560px] items-center gap-2.5">
               <span className="w-9 text-right text-[10px] tabular-nums text-white/35">
-                {formatTime(progress)}
+                {formatTime(shown)}
               </span>
               <SeekBar
                 value={percent}

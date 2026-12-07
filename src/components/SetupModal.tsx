@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { SpotifySettings } from "./SpotifySettings";
 import { SyncSettings } from "./SyncSettings";
@@ -36,12 +36,13 @@ export function SetupModal() {
   const [clientId, setClientId] = useState(status?.clientId ?? "");
   const [clientSecret, setClientSecret] = useState("");
   const [showSecret, setShowSecret] = useState(false);
-  const [cookiesPath, setCookiesPath] = useState("");
   const [crossfade, setCrossfadeState] = useState(false);
   const [crossfadeDuration, setCrossfadeDurationState] = useState(4);
   const [saving, setSaving] = useState(false);
   const [loggingIn, setLoggingIn] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
+  const [youtubeBusy, setYoutubeBusy] = useState<string | null>(null);
+  const cookiesFileRef = useRef<HTMLInputElement | null>(null);
 
   const authenticated = Boolean(status?.authenticated);
   const hasCredentials = Boolean(status?.hasCredentials);
@@ -133,19 +134,48 @@ export function SetupModal() {
     }
   };
 
-  const handleCookies = async () => {
-    setBusy("cookies");
+  const handleYoutubeLogin = async () => {
+    setYoutubeBusy("login");
     try {
-      const next = await api.setCookiesPath(cookiesPath.trim());
+      const next = await api.youtubeLogin();
       setStatus(next);
-      toast.push(
-        cookiesPath.trim() ? "Файл cookies сохранён." : "Cookies отключены.",
-        "success",
-      );
+      toast.push("YouTube подключён — cookies.txt сохранён автоматически.", "success");
+    } catch (error) {
+      const raw = errorMessage(error);
+      if (raw.startsWith("LOGIN_CANCELLED")) toast.push("Вход в YouTube отменён.", "info");
+      else toast.push(humanizeError(raw), "error");
+    } finally {
+      setYoutubeBusy(null);
+    }
+  };
+
+  const handleCookiesFile = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    setYoutubeBusy("import");
+    try {
+      const content = await file.text();
+      const next = await api.importCookiesText(content);
+      setStatus(next);
+      toast.push("cookies.txt сохранён в папку Aurora Music.", "success");
     } catch (error) {
       toast.push(humanizeError(errorMessage(error)), "error");
     } finally {
-      setBusy(null);
+      setYoutubeBusy(null);
+    }
+  };
+
+  const handleYoutubeLogout = async () => {
+    setYoutubeBusy("logout");
+    try {
+      const next = await api.youtubeLogout();
+      setStatus(next);
+      toast.push("Вы вышли из YouTube: cookies.txt удалён.", "info");
+    } catch (error) {
+      toast.push(humanizeError(errorMessage(error)), "error");
+    } finally {
+      setYoutubeBusy(null);
     }
   };
 
@@ -479,49 +509,92 @@ export function SetupModal() {
                   </div>
                 </div>
 
-                <div className="rounded-xl border border-white/[0.07] bg-white/[0.025] px-3.5 py-3">
+                <div className="liquid-glass-inner rounded-xl px-3.5 py-3">
                   <div className="flex items-center gap-2.5">
-                    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-white/[0.05] text-white/50">
+                    <div
+                      className={clsx(
+                        "flex h-8 w-8 shrink-0 items-center justify-center rounded-lg",
+                        status?.youtubeAuthorized
+                          ? "bg-emerald-400/10 text-emerald-300"
+                          : "bg-white/[0.05] text-white/50",
+                      )}
+                    >
                       <Cookie className="h-4 w-4" />
                     </div>
                     <div className="min-w-0 flex-1">
                       <div className="text-[12px] font-medium text-white/80">
-                        Cookies для возрастных треков
+                        YouTube и треки 18+
                       </div>
-                      <div className="text-[10.5px] text-white/35">
-                        Экспортируйте cookies.txt из браузера, если YouTube просит войти.{" "}
-                        {status?.cookiesSet && (
-                          <span className="text-emerald-300/80">Файл подключён.</span>
+                      <div className="text-[10.5px] leading-relaxed text-white/35">
+                        {status?.youtubeAuthorized ? (
+                          <span className="text-emerald-300/80">Авторизован</span>
+                        ) : (
+                          <span className="text-amber-300/80">Не авторизован</span>
                         )}
+                        {" · "}вход убирает проверку «вы не бот» и открывает треки 18+.
                       </div>
+                      {status?.cookiesPath && (
+                        <div className="mt-1 truncate text-[10px] text-white/25" title={status.cookiesPath}>
+                          {status.cookiesPath}
+                        </div>
+                      )}
                     </div>
                   </div>
-                  <div className="mt-2.5 flex gap-2">
-                    <div className="relative flex-1">
-                      <FolderOpen className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-white/25" />
-                      <input
-                        value={cookiesPath}
-                        onChange={(event) => setCookiesPath(event.target.value)}
-                        placeholder="C:\Users\you\cookies.txt"
-                        spellCheck={false}
-                        className="h-9 w-full rounded-lg border border-white/[0.08] bg-black/25 pl-8 pr-2.5 text-[11.5px] text-white/80 placeholder:text-white/22 outline-none focus:border-white/18"
-                      />
-                    </div>
+                  <div className="mt-2.5 flex flex-wrap gap-2">
                     <motion.button
                       type="button"
                       whileHover={{ scale: 1.03 }}
                       whileTap={{ scale: 0.97 }}
-                      onClick={handleCookies}
-                      disabled={busy !== null}
-                      className="flex h-9 items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.05] px-3 text-[11px] font-medium text-white/70 disabled:opacity-40"
+                      onClick={handleYoutubeLogin}
+                      disabled={youtubeBusy !== null}
+                      className="flex h-9 items-center gap-1.5 rounded-lg border border-[#ff5c7a]/30 bg-[#ff5c7a]/15 px-3 text-[11px] font-semibold text-[#ff9db0] disabled:opacity-40"
                     >
-                      {busy === "cookies" ? (
+                      {youtubeBusy === "login" ? (
                         <Loader2 className="h-3 w-3 animate-spin" />
                       ) : (
-                        <CheckCircle2 className="h-3 w-3" />
+                        <UserRound className="h-3 w-3" />
                       )}
-                      Сохранить
+                      Войти в YouTube
                     </motion.button>
+                    <input
+                      ref={cookiesFileRef}
+                      type="file"
+                      accept=".txt,text/plain"
+                      className="hidden"
+                      onChange={handleCookiesFile}
+                    />
+                    <motion.button
+                      type="button"
+                      whileHover={{ scale: 1.03 }}
+                      whileTap={{ scale: 0.97 }}
+                      onClick={() => cookiesFileRef.current?.click()}
+                      disabled={youtubeBusy !== null}
+                      className="flex h-9 items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.05] px-3 text-[11px] font-medium text-white/70 disabled:opacity-40"
+                    >
+                      {youtubeBusy === "import" ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <FolderOpen className="h-3 w-3" />
+                      )}
+                      Выбрать cookies.txt
+                    </motion.button>
+                    {status?.youtubeAuthorized && (
+                      <motion.button
+                        type="button"
+                        whileHover={{ scale: 1.03 }}
+                        whileTap={{ scale: 0.97 }}
+                        onClick={handleYoutubeLogout}
+                        disabled={youtubeBusy !== null}
+                        className="flex h-9 items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.04] px-3 text-[11px] font-medium text-white/60 disabled:opacity-40"
+                      >
+                        {youtubeBusy === "logout" ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <LogOut className="h-3 w-3" />
+                        )}
+                        Выйти
+                      </motion.button>
+                    )}
                   </div>
                 </div>
 

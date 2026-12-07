@@ -109,8 +109,12 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                let _ = window.hide();
+                // Only the main window hides to tray; auxiliary windows (YouTube
+                // sign-in) must close normally so the login poller can detect it.
+                if window.label() == "main" {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -119,6 +123,9 @@ pub fn run() {
             commands::oauth_login,
             commands::logout,
             commands::set_cookies_path,
+            commands::youtube_login,
+            commands::import_cookies_text,
+            commands::youtube_logout,
             commands::get_library,
             commands::get_playlist,
             commands::album_for_track,

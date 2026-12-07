@@ -8,6 +8,9 @@ export const api = {
   login: () => invoke<AuthStatus>("oauth_login"),
   logout: () => invoke<AuthStatus>("logout"),
   setCookiesPath: (path: string) => invoke<AuthStatus>("set_cookies_path", { path }),
+  youtubeLogin: () => invoke<AuthStatus>("youtube_login"),
+  importCookiesText: (content: string) => invoke<AuthStatus>("import_cookies_text", { content }),
+  youtubeLogout: () => invoke<AuthStatus>("youtube_logout"),
   library: () => invoke<Library>("get_library"),
   playlist: (playlistId: string) =>
     invoke<Track[]>("get_playlist", { playlistId }),
@@ -115,6 +118,15 @@ export function humanizeError(raw: string): string {
   }
   if (text.startsWith("SESSION_EXPIRED:")) {
     return text.replace("SESSION_EXPIRED:", "").trim();
+  }
+  if (text.startsWith("NEED_COOKIES:")) {
+    return text.replace("NEED_COOKIES:", "").trim();
+  }
+  if (text.startsWith("LOGIN_CANCELLED:")) {
+    return text.replace("LOGIN_CANCELLED:", "").trim();
+  }
+  if (text.startsWith("LOGIN_TIMEOUT:")) {
+    return text.replace("LOGIN_TIMEOUT:", "").trim();
   }
   return text;
 }

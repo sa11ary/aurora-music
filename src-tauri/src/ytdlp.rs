@@ -204,11 +204,27 @@ fn validate_id(video_id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// `Sign in to confirm you're not a bot`, age-gated / 18+ tracks, auth walls.
+/// A stable code lets the UI offer «Войти в YouTube» instead of a raw yt-dlp dump.
+pub fn is_auth_error(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    lower.contains("sign in to confirm")
+        || lower.contains("not a bot")
+        || lower.contains("confirm you're not a bot")
+        || lower.contains("confirm your age")
+        || lower.contains("age-restricted")
+        || lower.contains("age restricted")
+        || lower.contains("inappropriate for some users")
+        || lower.contains("login required")
+        || lower.contains("this video requires payment")
+        || (lower.contains("age") && lower.contains("confirm"))
+}
+
 fn friendly_error(stderr: &str) -> String {
-    let lower = stderr.to_lowercase();
-    if lower.contains("sign in to confirm") || lower.contains("age") && lower.contains("confirm") {
-        return "YouTube требует вход для этого трека. Укажите cookies.txt в настройках.".into();
+    if is_auth_error(stderr) {
+        return "NEED_COOKIES: YouTube требует вход для этого трека.".into();
     }
+    let lower = stderr.to_lowercase();
     if lower.contains("video unavailable") {
         return "Трек недоступен в вашем регионе.".into();
     }
@@ -242,13 +258,25 @@ pub const MAX_CACHE_BYTES: u64 = 1_536 * 1024 * 1024; // 1.5 GB
 pub const TARGET_CACHE_BYTES: u64 = 1_200 * 1024 * 1024; // shrink to 1.2 GB
 
 /// Apply the fast `yt-dlp` flags used for `-g` stream resolution + background download.
+///
+/// `youtube:player_client=tv,web` uses the TV/web clients that are far less likely to
+/// hit `Sign in to confirm you're not a bot`, while keeping the short socket timeout.
 pub fn apply_fast_flags(cmd: &mut Command) {
     cmd.arg("--force-ipv4")
         .arg("--no-playlist")
         .arg("--no-warnings")
         .arg("--no-check-certificates")
+        .arg("--extractor-args").arg("youtube:player_client=tv,web")
         .arg("--socket-timeout").arg("5")
         .arg("-f").arg(FAST_FORMAT);
+}
+
+/// Attach `--cookies <file>` to every `yt-dlp` invocation when a non-empty
+/// `%APPDATA%\com.aurora.music\cookies.txt` (or a manually chosen file) exists.
+pub fn apply_cookies(cmd: &mut Command, state: &AppState) {
+    if let Some(cookies) = state.cookies_path() {
+        cmd.arg("--cookies").arg(cookies);
+    }
 }
 
 fn watch_url(video_id: &str) -> String { format!("https://www.youtube.com/watch?v={video_id}") }
@@ -475,7 +503,11 @@ pub async fn resolve(state: &AppState, video_id: &str) -> Result<String, String>
     let _binary = ensure_binary(state, None).await.ok_or("YTDLP_MISSING: yt-dlp not found and auto-download failed")?;
     let url = match run_get_url(state, &watch_url(video_id)).await {
         Ok(u) => u,
-        Err(e) => { on_extract_error(state, video_id); return Err(e); } // clear broken caches + `yt-dlp -U`
+        Err(e) => {
+            // Auth / 18+ is not a broken cache: don't invalidate or force a binary update.
+            if !e.starts_with("NEED_COOKIES") { on_extract_error(state, video_id); } // clear broken caches + `yt-dlp -U`
+            return Err(e);
+        }
     };
     stream_cache_put(state, video_id, &url);
     spawn_local_download(state, video_id); // background: save local for 0 ms replay + LRU 1.5GB->1.2GB
@@ -500,15 +532,21 @@ pub async fn resolve_query_stream(state: &AppState, cache_key: &str, query: &str
     let _binary = ensure_binary(state, None).await.ok_or("YTDLP_MISSING")?;
     let attempts = query_attempts(query); let nkey = normalize_query(query); let akey = normalize_query(cache_key);
     let mut last_err = String::new();
+    let mut auth_blocked = false;
 
     for attempt in attempts {
         let search_arg = format!("ytsearch1:{attempt}");
-        let mut cmd = ytdlp_command(); apply_fast_flags(&mut cmd);
+        let mut cmd = ytdlp_command(); apply_fast_flags(&mut cmd); apply_cookies(&mut cmd, state);
         let output = match tokio::time::timeout(Duration::from_secs(12), cmd
             .arg(&search_arg).arg("--print").arg("id").arg("--print").arg("urls").arg("--skip-download")
             .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true)
             .output()).await { Ok(Ok(o)) => o, Ok(Err(e)) => { last_err = e.to_string(); continue; } Err(_) => { last_err = "timeout".into(); continue; } };
-        if !output.status.success() { last_err = String::from_utf8_lossy(&output.stderr).to_string(); continue; }
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+            // «Sign in to confirm you're not a bot» / 18+ — retrying other queries can't help.
+            if is_auth_error(&stderr) { auth_blocked = true; break; }
+            last_err = stderr; continue;
+        }
         let stdout = String::from_utf8_lossy(&output.stdout);
         let mut lines = stdout.lines().map(|l| l.trim()).filter(|l| !l.is_empty());
         let video_id = lines.next().unwrap_or("").trim().to_string();
@@ -525,8 +563,9 @@ pub async fn resolve_query_stream(state: &AppState, cache_key: &str, query: &str
         return Ok(crate::audio_proxy::proxied_or_direct(&stream_url));
     }
 
+    if auth_blocked { return Err("NEED_COOKIES: YouTube требует вход для этого трека.".into()); }
     on_extract_error(state, &akey);
-    Err(if last_err.is_empty() { format!("Не найдено на YouTube: {query}") } else { last_err })
+    Err(if last_err.is_empty() { format!("Не найдено на YouTube: {query}") } else { friendly_error(&last_err) })
 }
 
 fn find_search(state: &AppState, cache_key: &str, query: &str) -> Option<String> {
@@ -604,7 +643,7 @@ pub async fn find_youtube_video_id(state: &crate::state::AppState, cache_key: &s
     let mut id = String::new();
     for attempt in query_attempts(query) {
         let search_arg = format!("ytsearch1:{attempt}");
-        let mut cmd = ytdlp_command(); apply_fast_flags(&mut cmd);
+        let mut cmd = ytdlp_command(); apply_fast_flags(&mut cmd); apply_cookies(&mut cmd, state);
         let output = match tokio::time::timeout(Duration::from_secs(10), cmd
             .arg(&search_arg).arg("--print").arg("id").arg("--skip-download")
             .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
@@ -622,3 +661,29 @@ pub async fn find_youtube_video_id(state: &crate::state::AppState, cache_key: &s
     if let Ok(json) = serde_json::to_string(&legacy) { let _ = std::fs::write(&legacy_path, json); }
     Ok(id)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auth_errors_are_detected_and_stable() {
+        let bot_check = "ERROR: [youtube] abc: Sign in to confirm you're not a bot.";
+        assert!(is_auth_error(bot_check));
+        assert_eq!(
+            friendly_error(bot_check),
+            "NEED_COOKIES: YouTube требует вход для этого трека."
+        );
+
+        let age = "ERROR: This video is age-restricted. Please confirm your age.";
+        assert!(is_auth_error(age));
+        assert_eq!(
+            friendly_error(age),
+            "NEED_COOKIES: YouTube требует вход для этого трека."
+        );
+
+        let plain = "ERROR: Video unavailable in your region";
+        assert!(!is_auth_error(plain));
+    }
+}
+
