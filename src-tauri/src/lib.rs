@@ -1,3 +1,4 @@
+mod audio_proxy;
 mod auth;
 mod spotify;
 mod sync;
@@ -41,6 +42,9 @@ pub fn run() {
             let data_dir = app.path().app_data_dir()?;
             fs::create_dir_all(&config_dir)?;
             fs::create_dir_all(&data_dir)?;
+
+            // local CORS audio proxy for remote streams (Web Audio + CORS-safe playback)
+            audio_proxy::start_audio_proxy();
 
             let yt_dlp = ytdlp::find_binary(app.handle());
             if yt_dlp.is_none() {
@@ -120,6 +124,8 @@ pub fn run() {
             commands::resolve_track,
             commands::clear_audio_cache,
             commands::invalidate_stream,
+            commands::get_equalizer,
+            commands::set_equalizer,
             commands::media_metadata,
             commands::media_playback,
             commands::media_progress,

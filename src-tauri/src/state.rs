@@ -19,6 +19,18 @@ pub struct Tokens {
     pub scope: Option<String>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct EqualizerSettings {
+    pub enabled: bool,
+    pub preset: String,
+    pub bands: Vec<f64>,
+}
+
+impl Default for EqualizerSettings {
+    fn default() -> Self { Self { enabled: false, preset: "Flat".into(), bands: vec![0.0; 10] } }
+}
+
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppConfig {
@@ -31,6 +43,8 @@ pub struct AppConfig {
     pub supabase_url: Option<String>,
     #[serde(default)]
     pub supabase_anon_key: Option<String>,
+    #[serde(default)]
+    pub equalizer: EqualizerSettings,
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]

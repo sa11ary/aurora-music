@@ -235,9 +235,8 @@ fn friendly_error(stderr: &str) -> String {
 // ---- Fast resolution + stream cache + local LRU audio cache -------------
 
 /// Fast YouTube extraction: force IPv4, no playlist, no warnings, no cert checks,
-/// short socket timeout, mobile clients, best m4a/opus audio.
-pub const FAST_FORMAT: &str = "bestaudio[ext=m4a]/bestaudio[acodec=opus]/bestaudio";
-pub const FAST_EXTRACTOR_ARGS: &str = "youtube:player_client=android,ios";
+/// short socket timeout, best available audio. (No restrictive `player_client`.)
+pub const FAST_FORMAT: &str = "bestaudio/best";
 pub const STREAM_TTL_SECS: i64 = 12_600; // 3.5 hours
 pub const MAX_CACHE_BYTES: u64 = 1_536 * 1024 * 1024; // 1.5 GB
 pub const TARGET_CACHE_BYTES: u64 = 1_200 * 1024 * 1024; // shrink to 1.2 GB
@@ -249,7 +248,6 @@ pub fn apply_fast_flags(cmd: &mut Command) {
         .arg("--no-warnings")
         .arg("--no-check-certificates")
         .arg("--socket-timeout").arg("5")
-        .arg("--extractor-args").arg(FAST_EXTRACTOR_ARGS)
         .arg("-f").arg(FAST_FORMAT);
 }
 
@@ -287,6 +285,38 @@ fn stream_cache_put(state: &AppState, video_id: &str, stream_url: &str) {
 /// On playback error from a cached link: delete entry + next `resolve` fetches fresh.
 pub fn invalidate_stream(state: &AppState, video_id: &str) {
     let mut cache = read_stream_cache(state); cache.remove(video_id); write_stream_cache(state, &cache);
+}
+
+/// Drop `search_cache` (+ legacy `spotify_to_youtube`) entries mapping anything to `video_id`.
+fn clear_search_for_id(state: &AppState, video_id: &str) {
+    let mut search = read_search_cache(state); let before = search.len();
+    search.retain(|_, v| v != video_id);
+    if search.len() != before { write_search_cache(state, &search); }
+    let legacy_path = app_data_of(state).join("spotify_to_youtube.json");
+    if let Ok(raw) = std::fs::read_to_string(&legacy_path) {
+        if let Ok(mut legacy) = serde_json::from_str::<std::collections::HashMap<String, String>>(&raw) {
+            let len = legacy.len(); legacy.retain(|_, v| v != video_id);
+            if legacy.len() != len { if let Ok(json) = serde_json::to_string(&legacy) { let _ = std::fs::write(legacy_path, json); } }
+        }
+    }
+}
+
+/// Background `yt-dlp -U` self-update (hidden `CREATE_NO_WINDOW`, no console). Best-effort.
+fn spawn_ytdlp_update() {
+    tokio::spawn(async move {
+        let mut cmd = ytdlp_command();
+        cmd.arg("-U").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
+        #[cfg(target_os = "windows")]
+        { cmd.creation_flags(CREATE_NO_WINDOW); }
+        let _ = tokio::time::timeout(Duration::from_secs(120), cmd.output()).await;
+    });
+}
+
+/// On audio-extraction error: clear broken caches + try a background `yt-dlp` update.
+fn on_extract_error(state: &AppState, video_id: &str) {
+    invalidate_stream(state, video_id);   // stream_cache
+    clear_search_for_id(state, video_id); // search_cache (+ legacy)
+    spawn_ytdlp_update();                 // `yt-dlp -U`
 }
 
 // ---- Search cache (normalized "artist - title" -> youtube_video_id) -----
@@ -381,14 +411,17 @@ pub async fn resolve(state: &AppState, video_id: &str) -> Result<String, String>
     if let Some(path) = find_cached_audio(state, video_id) { touch(&path); return Ok(path); }
 
     // fast: cached direct stream URL (<1.5 GB cache file).
-    if let Some(url) = stream_cache_get(state, video_id) { spawn_local_download(state, video_id); return Ok(url); }
+    if let Some(url) = stream_cache_get(state, video_id) { spawn_local_download(state, video_id); return Ok(crate::audio_proxy::proxied_or_direct(&url)); }
 
     // ensure binary (cached in memory), then `yt-dlp ... -g` fast.
     let _binary = ensure_binary(state, None).await.ok_or("YTDLP_MISSING: yt-dlp not found and auto-download failed")?;
-    let url = run_get_url(state, &watch_url(video_id)).await?;
+    let url = match run_get_url(state, &watch_url(video_id)).await {
+        Ok(u) => u,
+        Err(e) => { on_extract_error(state, video_id); return Err(e); } // clear broken caches + `yt-dlp -U`
+    };
     stream_cache_put(state, video_id, &url);
     spawn_local_download(state, video_id); // background: save local for 0 ms replay + LRU 1.5GB->1.2GB
-    Ok(url)
+    Ok(crate::audio_proxy::proxied_or_direct(&url))
 }
 
 pub fn clear_cache(state: &AppState) -> Result<f64, String> {

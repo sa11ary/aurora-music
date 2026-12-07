@@ -137,6 +137,25 @@ pub fn clear_audio_cache(state: State<'_, AppState>) -> Result<f64, String> {
     ytdlp::clear_cache(&state)
 }
 
+/// Read persisted 10-band equalizer settings from `%APPDATA%\com.aurora.music\config.json`.
+#[tauri::command]
+pub fn get_equalizer(state: State<'_, AppState>) -> crate::state::EqualizerSettings {
+    state.snapshot_config().equalizer
+}
+
+/// Persist 10-band equalizer settings to `%APPDATA%\com.aurora.music\config.json`.
+#[tauri::command]
+pub fn set_equalizer(state: State<'_, AppState>, equalizer: crate::state::EqualizerSettings) -> Result<(), String> {
+    let mut eq = equalizer;
+    // clamp -12..+12, exactly 10 bands
+    eq.bands = (0..10).map(|i| eq.bands.get(i).copied().unwrap_or(0.0).clamp(-12.0, 12.0)).collect();
+    let mut cfg = state.snapshot_config();
+    cfg.equalizer = eq;
+    state.save_config(&cfg)?;
+    *state.config.lock().unwrap() = cfg;
+    Ok(())
+}
+
 /// On playback error from a cached stream link: delete `stream_cache.json` entry + refetch fresh.
 #[tauri::command]
 pub fn invalidate_stream(state: State<'_, AppState>, video_id: String) {
@@ -447,7 +466,13 @@ pub async fn get_lyrics(artist: String, title: String) -> Result<serde_json::Val
     Ok(serde_json::json!({ "syncedLyrics": null, "plainLyrics": null }))
 }
 
-fn clean_query(s: &str) -> String { let mut out=s.to_string(); for marker in ["(official video)","(official music video)","[official video]","[lyrics]","(lyrics)","[audio]","(audio)","official video","official music video"] { let lower=out.to_lowercase(); if let Some(pos)=lower.find(marker){ out.truncate(pos); } } out.trim().to_string() }
+fn clean_query(s: &str) -> String {
+    let mut out = s.to_string();
+    for marker in ["(official video)","(official music video)","[official video]","[lyrics]","(lyrics)","[audio]","(audio)","official video","official music video","(feat.","(ft.","[feat.","[ft."] {
+        let lower = out.to_lowercase(); if let Some(pos) = lower.find(marker) { out.truncate(pos); }
+    }
+    out.trim().to_string()
+}
 fn urlencoding(s: &str) -> String { url::form_urlencoded::byte_serialize(s.as_bytes()).collect() }
 
 #[tauri::command]
