@@ -167,6 +167,22 @@ pub fn set_crossfade(state: State<'_, AppState>, crossfade: bool, crossfade_dura
     let mut cfg = state.snapshot_config(); cfg.crossfade = crossfade; cfg.crossfade_duration = crossfade_duration.clamp(1, 12); state.save_config(&cfg)?; *state.config.lock().unwrap() = cfg; Ok(())
 }
 
+// ---- Lazy real album titles (`album_cache.json`, Deezer, no YouTube quota) ----
+
+fn album_cache_path(state:&AppState)->std::path::PathBuf{ state.auth_path.with_file_name("album_cache.json") }
+fn read_album_cache(state:&AppState)->std::collections::HashMap<String,String>{ std::fs::read_to_string(album_cache_path(state)).ok().and_then(|r|serde_json::from_str(&r).ok()).unwrap_or_default() }
+fn write_album_cache(state:&AppState,m:&std::collections::HashMap<String,String>){ let p=album_cache_path(state); if let Some(parent)=p.parent(){let _=std::fs::create_dir_all(parent);} if let Ok(j)=serde_json::to_string(m){let _=std::fs::write(p,j);} }
+
+#[tauri::command]
+pub async fn album_for_track(state:State<'_,AppState>, artist:String, title:String)->Result<String,String>{
+    let clean=crate::ytdlp::clean_track_title(&title); let key=format!("{}::{}",artist.trim().to_lowercase(),clean.trim().to_lowercase()); let key=key.split_whitespace().collect::<Vec<_>>().join(" ");
+    if let Some(hit)=read_album_cache(&state).get(&key){ return Ok(hit.clone()); }
+    let q=format!("{artist} {clean}"); let enc:String=url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
+    let url=format!("https://api.deezer.com/search?q={enc}&limit=1"); let mut out=String::new();
+    if let Ok(res)=state.http.get(url).send().await{ if let Ok(j)=res.json::<serde_json::Value>().await { out=j["data"].as_array().and_then(|a|a.first()).and_then(|x|x["album"]["title"].as_str()).unwrap_or_default().to_string(); } }
+    let mut cache=read_album_cache(&state); cache.insert(key,out.clone()); write_album_cache(&state,&cache); Ok(out) // negative cache avoids repeats; caller keeps `album`/hides placeholder
+}
+
 // ---- Local playlists (`%APPDATA%\com.aurora.music\local_playlists.json`) ----
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Default)]
@@ -193,19 +209,28 @@ pub fn local_add_to_playlist(state:State<'_,AppState>, playlist_id:String, track
     if !pl.tracks.iter().any(|t|t.id==track.id){ pl.tracks.push(track); } pl.track_count=pl.tracks.len() as u32; write_local_playlists(&state,&all)
 }
 
+#[tauri::command]
+pub fn local_remove_from_playlist(state:State<'_,AppState>, playlist_id:String, track_id:String)->Result<(),String>{ let mut all=read_local_playlists(&state); let Some(pl)=all.iter_mut().find(|p|p.id==playlist_id)else{return Err("local playlist not found".into());}; pl.tracks.retain(|t|t.id!=track_id); pl.track_count=pl.tracks.len() as u32; write_local_playlists(&state,&all) }
+
+#[tauri::command]
+pub fn local_replace_from_playlist(state:State<'_,AppState>, playlist_id:String, track_id:String, replacement:Track)->Result<(),String>{ let mut all=read_local_playlists(&state); let Some(pl)=all.iter_mut().find(|p|p.id==playlist_id)else{return Err("local playlist not found".into());}; let pos=pl.tracks.iter().position(|t|t.id==track_id); if let Some(i)=pos{ pl.tracks[i]=replacement; } else { pl.tracks.push(replacement); } pl.track_count=pl.tracks.len() as u32; write_local_playlists(&state,&all) }
+
 // ---- Listening stats (`listening_stats.json`) ----------------------------
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Default)]
 #[serde(rename_all="camelCase",default)]
-pub struct ListeningRecord { pub at:i64, pub month:String, pub artist:String, pub title:String, pub track_id:String, pub seconds:i32, pub wave:bool }
+pub struct ListeningRecord { pub at:i64, pub month:String, pub artist:String, pub title:String, pub track_id:String, pub seconds:i32, pub wave:bool, #[serde(default)] pub kind:String }
 
 fn listening_path(state:&AppState)->std::path::PathBuf{ state.auth_path.with_file_name("listening_stats.json") }
 fn read_listening(state:&AppState)->Vec<ListeningRecord>{ std::fs::read_to_string(listening_path(state)).ok().and_then(|r|serde_json::from_str(&r).ok()).unwrap_or_default() }
 
 #[tauri::command]
-pub fn record_listening(state:State<'_,AppState>, artist:String, title:String, track_id:String, month:String, seconds:i32, wave:bool)->Result<(),String>{
-    let mut v=read_listening(&state); v.push(ListeningRecord{ at:crate::state::now_unix(), month, artist, title, track_id, seconds: seconds.max(30), wave }); let p=listening_path(&state); if let Some(parent)=p.parent(){let _=std::fs::create_dir_all(parent);} std::fs::write(p,serde_json::to_string(&v).map_err(|e|e.to_string())?).map_err(|e|e.to_string())
+pub fn record_listening(state:State<'_,AppState>, artist:String, title:String, track_id:String, month:String, seconds:i32, wave:bool, kind:String)->Result<(),String>{
+    let mut v=read_listening(&state); let kind2=if kind.is_empty(){"listening".into()}else{kind.clone()}; let secs=if kind2=="listening"||kind2=="listen"||kind2=="completed"||kind2=="like" { seconds.max(30) } else { seconds.max(0) }; v.push(ListeningRecord{ at:crate::state::now_unix(), month, artist, title, track_id, seconds: secs, wave, kind:kind2 }); let p=listening_path(&state); if let Some(parent)=p.parent(){let _=std::fs::create_dir_all(parent);} std::fs::write(p,serde_json::to_string(&v).map_err(|e|e.to_string())?).map_err(|e|e.to_string())
 }
+
+#[tauri::command]
+pub fn listening_events(state:State<'_,AppState>)->Vec<ListeningRecord>{ read_listening(&state) }
 
 #[tauri::command]
 pub fn listening_stats(state:State<'_,AppState>, month:String)->serde_json::Value{
@@ -216,6 +241,27 @@ pub fn listening_stats(state:State<'_,AppState>, month:String)->serde_json::Valu
     let mut top_tracks:Vec<_>=track_counts.iter().map(|((artist,title),count)|serde_json::json!({"artist":artist,"title":title,"count":count})).collect(); top_tracks.sort_by(|a,b|b["count"].as_i64().unwrap_or(0).cmp(&a["count"].as_i64().unwrap_or(0))); let top_track=top_tracks.first().cloned().unwrap_or(serde_json::Value::Null); 
     let vibe=if top_artists.is_empty(){serde_json::json!({"title":"Вайб месяца в «Моей волне»","text":"Послушайте «Мою волну», чтобы собрать статистику."})}else{ let a=&top_artists[0]; serde_json::json!({"title":"Вайб месяца в «Моей волне»","text":format!("{} возвращается чаще всего; ваш месяц построен вокруг этого артиста.",a["name"].as_str().unwrap_or("")),"artist":a["name"],"waveCount":recs.iter().filter(|r|r.wave).count()}) };
     serde_json::json!({ "month":month, "totalTracks":total_tracks, "totalSeconds":total_seconds, "totalMinutes":total_seconds/60, "topTrack":top_track, "topArtists":top_artists, "vibe":vibe })
+}
+
+#[tauri::command]
+pub fn get_volume_state(state: State<'_, AppState>) -> serde_json::Value { let c=state.snapshot_config(); serde_json::json!({"volume": null,"lastVolume": if c.last_volume>0.0 {c.last_volume}else{0.75},"isMuted":c.is_muted}) }
+#[tauri::command]
+pub fn set_volume_state(state: State<'_, AppState>, last_volume: f64, is_muted: bool)->Result<(),String>{ let mut cfg=state.snapshot_config(); if last_volume>0.0{cfg.last_volume=last_volume.clamp(0.0,1.0);} cfg.is_muted=is_muted; state.save_config(&cfg)?; *state.config.lock().unwrap()=cfg; Ok(()) }
+
+// ---- Playlist Doctor helpers (no YouTube API; local + replacement checks via `yt-dlp`) ----
+
+#[tauri::command]
+pub async fn check_track(state:State<'_,AppState>, track_id:String, artist:String, title:String)->Result<bool,String>{
+    if let Some(rest)=track_id.strip_prefix("spotify::") { let mut p=rest.splitn(2,"::"); let a=p.next().unwrap_or(&artist); let t=p.next().unwrap_or(&title); return Ok(check_track_available_inner(&state,a,t).await); }
+    if track_id.starts_with("spotify::"){ return Ok(check_track_available_inner(&state,&artist,&title).await); }
+    if track_id.chars().all(|c|c.is_ascii_alphanumeric()||c=='-'||c=='_') && track_id.len()<=20 { return Ok(crate::ytdlp::check_youtube_id(&state,&track_id).await); }
+    Ok(check_track_available_inner(&state,&artist,&title).await)
+}
+async fn check_track_available_inner(state:&AppState,artist:&str,title:&str)->bool{ let q=format!("{artist} - {title}"); match crate::ytdlp::find_youtube_video_id(state,&format!("check::{artist}::{title}"),&q).await { Ok(id)=> crate::ytdlp::check_youtube_id(state,&id).await, Err(_)=>false } }
+
+#[tauri::command]
+pub async fn find_replacement(state:State<'_,AppState>, track_id:String, artist:String, title:String)->Result<Track,String>{
+    let _=track_id; let clean=crate::ytdlp::clean_track_title(&title); let query=format!("{artist} - {clean} audio"); let cache_key=format!("{artist}::{clean}"); let id=crate::ytdlp::find_youtube_video_id(&state,&cache_key,&query).await?; Ok(Track{ id, title:clean, artist, album:String::new(), cover:String::new(), duration:0, playlist_item_id:None })
 }
 
 /// On playback error from a cached stream link: delete `stream_cache.json` entry + refetch fresh.

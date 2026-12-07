@@ -8,6 +8,7 @@ import {
   Repeat,
   Repeat1,
   Shuffle,
+  Sparkles,
   SkipBack,
   SkipForward,
   Volume1,
@@ -22,6 +23,7 @@ import { LyricsPanel } from "./LyricsPanel";
 import { Mic2 } from "lucide-react";
 import { SlidersHorizontal } from "lucide-react";
 import { AnimatePresence } from "framer-motion";
+import { createPortal } from "react-dom";
 import { formatTime } from "../lib/format";
 import { rgba } from "../lib/colors";
 import { Cover } from "./Cover";
@@ -33,6 +35,7 @@ export function PlayerDock() {
   const jam = useJam();
   const [eqOpen, setEqOpen] = useState(false);
   const [lyricsOpen, setLyricsOpen] = useState(false);
+  const [shuffleOpen, setShuffleOpen] = useState(false);
   useEffect(() => { const open = () => setEqOpen(true); window.addEventListener("aurora:open-equalizer", open); return () => window.removeEventListener("aurora:open-equalizer", open); }, []);
   const { progress, duration } = usePlayerProgress();
   const [hovering, setHovering] = useState(false);
@@ -104,9 +107,9 @@ export function PlayerDock() {
               <DockButton
                 label="Перемешать"
                 active={player.shuffle}
-                onClick={player.toggleShuffle}
+                onClick={() => setShuffleOpen((v)=>!v)}
               >
-                <Shuffle className="h-[15px] w-[15px]" />
+                {player.shuffleMode === "smart" ? <Sparkles className="h-[15px] w-[15px]" /> : <Shuffle className="h-[15px] w-[15px]" />}
               </DockButton>
               <DockButton label="Предыдущий" onClick={() => { player.previous(); }} disabled={!hasTrack || !jam.canControl()}>
                 <SkipBack className="h-[17px] w-[17px] fill-current" />
@@ -182,8 +185,8 @@ export function PlayerDock() {
                 hovering ? "w-[116px] opacity-100" : "w-[94px] opacity-90",
               )}
             >
-              <VolumeIcon volume={player.volume} onClick={() => player.setVolume(player.volume > 0 ? 0 : 0.75)} />
-              <VolumeBar value={player.volume} onChange={player.setVolume} />
+              <VolumeIcon volume={player.volume} onClick={player.toggleMute} />
+              <VolumeBar value={player.volume} onChange={(v)=>{ if(v>0 && player.isMuted) player.setMuted(false); player.setVolume(v); }} />
             </div>
           </div>
         </div>
@@ -197,9 +200,23 @@ export function PlayerDock() {
           />
         )}
       </motion.div>
+      {shuffleOpen && createPortal(<ShuffleModeMenu mode={player.shuffleMode} onClose={()=>setShuffleOpen(false)} onSelect={(m)=>{ player.setShuffleMode(m); setShuffleOpen(false); }} />, document.body)}
       <AnimatePresence>{eqOpen && <EqualizerPanel onClose={() => setEqOpen(false)} />}</AnimatePresence>
       <AnimatePresence>{lyricsOpen && <LyricsPanel onClose={() => setLyricsOpen(false)} />}</AnimatePresence>
     </div>
+  );
+}
+
+function ShuffleModeMenu({ mode, onClose, onSelect }: { mode:"off"|"normal"|"smart"; onClose:()=>void; onSelect:(m:"off"|"normal"|"smart")=>void }) {
+  return (
+    <motion.div key="shuffle-menu" initial={{opacity:0}} animate={{opacity:1}} onClick={onClose} className="fixed inset-0 z-[170]" >
+      <motion.div initial={{opacity:0,y:8,scale:0.97}} animate={{opacity:1,y:0,scale:1}} onClick={(e)=>e.stopPropagation()} className="liquid-glass absolute bottom-[112px] left-1/2 w-[280px] -translate-x-1/2 rounded-[22px] p-1.5 shadow-[0_24px_70px_rgba(0,0,0,0.55)]" style={{left:"50%"}}>
+        <div className="px-3 pb-1 pt-1.5 text-[10px] font-semibold uppercase tracking-[0.16em] text-white/35">Перемешивание</div>
+        <button type="button" onClick={()=>onSelect("normal")} className={"flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left text-[12.5px] "+(mode==="normal"?"bg-white/[0.1] text-white":"text-white/75 hover:bg-white/[0.06]")}><Shuffle className="h-4 w-4" />Обычное перемешивание</button>
+        <button type="button" onClick={()=>onSelect("smart")} className={"flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left text-[12.5px] "+(mode==="smart"?"bg-white/[0.1] text-[#ff8fa6]":"text-white/75 hover:bg-white/[0.06]")}><Sparkles className="h-4 w-4 text-[#ff8fa6]" />Умное перемешивание ✨</button>
+        <button type="button" onClick={()=>onSelect("off")} className={"flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left text-[12.5px] "+(mode==="off"?"bg-white/[0.1] text-white":"text-white/75 hover:bg-white/[0.06]")}><Shuffle className="h-4 w-4 opacity-50" />Выключить перемешивание</button>
+      </motion.div>
+    </motion.div>
   );
 }
 

@@ -18,6 +18,7 @@ import { useToast } from "./ToastContext";
 import type { RGB, Track } from "../types";
 
 export type RepeatMode = "off" | "all" | "one";
+export type ShuffleMode = "off" | "normal" | "smart";
 
 function isHttpUrl(s: string): boolean { return /^https?:\/\//i.test(s); }
 
@@ -51,8 +52,15 @@ interface PlayerContextValue {
   isPlaying: boolean;
   loading: boolean;
   shuffle: boolean;
+  shuffleMode: ShuffleMode;
+  setShuffleMode: (mode: ShuffleMode) => void;
   repeat: RepeatMode;
   volume: number;
+  /** Remembered volume before Mute (restored on Unmute); persisted `config.json`. */
+  lastVolume: number;
+  isMuted: boolean;
+  toggleMute: () => void;
+  setMuted: (muted: boolean) => void;
   palette: RGB[];
   isQueueOpen: boolean;
   playFrom: (queue: Track[], index: number, shuffleStart?: boolean) => void;
@@ -100,6 +108,8 @@ function readStoredVolume(): number {
   return Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : 0.75;
 }
 
+function readStoredLastVolume(): number { const raw=localStorage.getItem("aurora.lastVolume"); const v=Number(raw); return Number.isFinite(v) && v>0 ? Math.min(1,v):0.75; }
+
 function readStoredRepeat(): RepeatMode {
   const raw = localStorage.getItem("aurora.repeat");
   return raw === "all" || raw === "one" ? raw : "off";
@@ -119,6 +129,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const retryStreamRef = useRef<Set<string>>(new Set());
   const skippedTrackIds = useRef<Set<string>>(new Set()); // «Моя волна» silently skipped (session)
   const recordedListeningRef = useRef<string | null>(null); // count once per track after 30s
+  const seekedCurrentTrackRef = useRef(false); // early-skip only if no rewind/seek on current track
   // crossfade (smooth transitions 1–12s, saved `config.json`)
   const crossfadeEnabledRef = useRef(false);
   const crossfadeDurationRef = useRef(4);
@@ -182,12 +193,16 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const [volume, setVolumeState] = useState(readStoredVolume);
   const volumeRef = useRef(volume);
   volumeRef.current = volume;
+  const [lastVolume, setLastVolumeState] = useState(readStoredLastVolume); const lastVolumeRef = useRef(lastVolume); lastVolumeRef.current=lastVolume;
+  const [isMuted, setMutedState] = useState(() => readStoredVolume()===0); const mutedRef = useRef(isMuted); mutedRef.current=isMuted;
 
   const [shuffle, setShuffleState] = useState(
     () => localStorage.getItem("aurora.shuffle") === "1",
   );
   const shuffleRef = useRef(shuffle);
   shuffleRef.current = shuffle;
+  const [shuffleMode, setShuffleModeState] = useState<ShuffleMode>(() => { const m=localStorage.getItem("aurora.shuffleMode"); return m==="normal"||m==="smart"||m==="off" ? m : (shuffle?"normal":"off"); });
+  const shuffleModeRef = useRef(shuffleMode); shuffleModeRef.current=shuffleMode;
 
   const [repeat, setRepeatState] = useState<RepeatMode>(readStoredRepeat);
   const repeatRef = useRef(repeat);
@@ -223,7 +238,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     const wasA = activeEl === audioARef.current; const inactiveEl = (wasA ? audioBRef.current : audioARef.current) ?? audioBRef.current ?? audioARef.current; if (!inactiveEl) return;
     const ctx = equalizerRef.current.audioContext; if (!ctx) return;
     const gainActive = wasA ? equalizerRef.current.gainA : equalizerRef.current.gainB; const gainInactive = wasA ? equalizerRef.current.gainB : equalizerRef.current.gainA;
-    const token = ++loadToken.current; recordedListeningRef.current = null; const fade = Math.max(0.1, Math.min(12, secs || 0.4));
+    const token = ++loadToken.current; recordedListeningRef.current = null; seekedCurrentTrackRef.current = false; const fade = Math.max(0.1, Math.min(12, secs || 0.4));
     setLoading(true); setTrack(nextTrack); setProgress(0); setDuration(nextTrack.duration || 0); crossfadeStartedRef.current = true;
 
     api.palette(nextTrack.cover).then((colors)=>{ if(loadToken.current===token && colors.length>0) setPalette(colors); }).catch(()=>undefined);
@@ -263,7 +278,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         await crossfadeTo(nextTrack, opts.crossfade); return;
       }
 
-      const token = ++loadToken.current; recordedListeningRef.current = null;
+      const token = ++loadToken.current; recordedListeningRef.current = null; seekedCurrentTrackRef.current = false;
       crossfadeStartedRef.current = false;
       audio.pause();
       setLoading(true);
@@ -401,9 +416,16 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     [playFrom],
   );
 
+  const recordCurrentOutcome = useCallback((kind: "skipped" | "completed") => {
+    const t=trackRef.current; if(!t) return; const active=audioRef.current; const cur=active?.currentTime ?? progressRef.current; const total=durationRef.current || t.duration || active?.duration || 0; const d=new Date(); const month=`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}`;
+    if(kind==="skipped" && !(cur<15 && !seekedCurrentTrackRef.current)) return; if(kind==="completed" && !(total>0 && cur/total>0.7)) return;
+    void api.recordListening({artist:t.artist,title:t.title,trackId:t.id,month,seconds:Math.floor(cur),wave:waveModeRef.current,kind}).catch(()=>undefined);
+  }, []);
+
   // "Следующий трек" / auto-advance: strictly follow the current queue order.
   // When Shuffle is on, `queue` IS the Fisher-Yates shuffled queue (no random-on-the-fly).
   const next = useCallback((crossfadeSecs?: number) => {
+    recordCurrentOutcome("completed"); recordCurrentOutcome("skipped"); // full listen + early-skip tracking
     const currentQueue = queueRef.current;
     const upNext = upNextRef.current;
     const fade = crossfadeSecs ?? (crossfadeEnabledRef.current ? 0.4 : undefined); // manual «Следующий» micro-crossfade 0.4s; auto uses N
@@ -416,10 +438,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     }
     setIndex(target);
     void loadAndPlay(currentQueue[target], { crossfade: fade });
-  }, [loadAndPlay, setIndex]);
+  }, [loadAndPlay, setIndex, recordCurrentOutcome]);
   nextRef.current = next;
 
   const previous = useCallback(() => {
+    recordCurrentOutcome("completed"); recordCurrentOutcome("skipped");
     const currentQueue = queueRef.current;
     if (currentQueue.length === 0) return;
     const audio = audioRef.current;
@@ -431,13 +454,14 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     if (target < 0) target = currentQueue.length - 1;
     setIndex(target);
     void loadAndPlay(currentQueue[target]);
-  }, [loadAndPlay, setIndex]);
+  }, [loadAndPlay, setIndex, recordCurrentOutcome]);
 
   const seek = useCallback(
     (seconds: number) => {
       const audio = audioRef.current;
       const max = durationRef.current || audio?.duration || 0;
       const clamped = Math.min(Math.max(0, seconds), max > 0 ? max : seconds);
+      seekedCurrentTrackRef.current = true; // early-skip only applies if no rewind
       if (audio && Number.isFinite(clamped)) {
         audio.currentTime = clamped;
       }
@@ -463,13 +487,17 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const setVolume = useCallback((value: number) => {
-    const clamped = Math.min(1, Math.max(0, value));
-    setVolumeState(clamped);
-    localStorage.setItem("aurora.volume", String(clamped));
-    if (audioRef.current) audioRef.current.volume = clamped;
-    if (audioARef.current) audioARef.current.volume = clamped;
-    if (audioBRef.current) audioBRef.current.volume = clamped;
+    const clamped = Math.min(1, Math.max(0, value)); setVolumeState(clamped); localStorage.setItem("aurora.volume", String(clamped));
+    if(clamped>0){ lastVolumeRef.current=clamped; setLastVolumeState(clamped); localStorage.setItem("aurora.lastVolume", String(clamped)); }
+    mutedRef.current=clamped===0; setMutedState(clamped===0);
+    void api.setVolumeState(lastVolumeRef.current, clamped===0).catch(()=>undefined); // `config.json`
+    if (audioRef.current) audioRef.current.volume = clamped; if (audioARef.current) audioARef.current.volume = clamped; if (audioBRef.current) audioBRef.current.volume = clamped;
   }, []);
+
+  const setMuted = useCallback((muted: boolean) => { if(muted){ if(volumeRef.current>0){lastVolumeRef.current=volumeRef.current;setLastVolumeState(volumeRef.current);localStorage.setItem("aurora.lastVolume",String(volumeRef.current));} setVolume(0); } else { setVolume(lastVolumeRef.current>0?lastVolumeRef.current:0.75); } }, []);
+  const toggleMute = useCallback(() => { if (mutedRef.current || volumeRef.current===0) { const restore=lastVolumeRef.current>0?lastVolumeRef.current:0.75; setVolume(restore); } else { lastVolumeRef.current=volumeRef.current;setLastVolumeState(volumeRef.current);localStorage.setItem("aurora.lastVolume",String(volumeRef.current)); setVolume(0); } }, []);
+  const toggleMuteRef = useRef(toggleMute); toggleMuteRef.current=toggleMute;
+  useEffect(()=>{ void api.getVolumeState().then((s)=>{ if(s.lastVolume>0){lastVolumeRef.current=s.lastVolume;setLastVolumeState(s.lastVolume);localStorage.setItem("aurora.lastVolume",String(s.lastVolume));} }).catch(()=>undefined); },[]);
 
   // Turn Shuffle ON: build a Fisher-Yates shuffled queue from the original order,
   // keep the currently playing track first so music is not interrupted.
@@ -502,14 +530,42 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     setIndex(target); // no reload / no interruption
   }, [setIndex, setQueue]);
 
-  const toggleShuffle = useCallback(() => {
-    const next = !shuffleRef.current;
-    shuffleRef.current = next;
-    localStorage.setItem("aurora.shuffle", next ? "1" : "0");
-    if (next) enableShuffle();
-    else disableShuffle();
-    setShuffleState(next);
-  }, [disableShuffle, enableShuffle]);
+  // «Умное перемешивание»: weighted Fisher-Yates + 1 recommendation per 2–3 source tracks.
+  const enableSmartShuffle = useCallback(async () => {
+    const originalAll = (originalQueueRef.current.length > 0 ? originalQueueRef.current : queueRef.current).slice();
+    const original = originalAll.filter((t) => !t.smartInserted);
+    originalQueueRef.current = original; if (original.length===0) return;
+    const currentId = trackRef.current?.id; const currentTrack = currentId ? original.find((t)=>t.id===currentId) ?? trackRef.current : original[0];
+    const key = (t: Track) => `${t.artist}::${t.title}`.toLowerCase().trim(); const ids=new Set(original.map((t)=>t.id)); const keys=new Set(original.map(key));
+    const rest = original.filter((t) => t.id!==currentTrack?.id);
+    // scoring from local listening history + likes
+    let events: { artist:string; title:string; kind?:string; at?:number }[] = []; try { events = await api.listeningEvents(); } catch { /* offline */ }
+    const score = new Map<string,number>(); const now=Date.now()/1000;
+    for (const e of events) { const k=key(e as Track); const kind=e.kind??""; let s=kind==="completed"||kind==="like"||kind==="listening" ? 1.2 : kind==="skipped" ? -1 : 0.3; if((e.at??0)>0 && now-(e.at??0) < 14*86400) s+=0.3; score.set(k,(score.get(k)??0)+s); }
+    try { const prof=await api.waveProfile(); for(const t of prof.likedTracks??[]) score.set(key(t as Track),(score.get(key(t as Track))??0)+1.5); } catch { /* ignore */ }
+    const shuffled = fisherYates(rest);
+    shuffled.sort((a,b)=>((score.get(key(b))??0)-(score.get(key(a))??0)) * 0.35 + (Math.random()-0.5)); // weighted shuffle, not plain random-on-the-fly
+    const source = currentTrack ? [currentTrack, ...shuffled.filter((t)=>t.id!==currentTrack.id)] : shuffled;
+
+    // recommendations: 1 per 2–3 source tracks; don't alter saved playlist
+    let recs: Track[] = [];
+    try {
+      const seedArtist = currentTrack?.artist || original[0]?.artist || ""; const exclude=[...keys,...original.map(key)];
+      const generated = await api.waveGenerate({character:"Всё подряд",mood:"",activity:"",language:"Все"}, seedArtist ? {kind:"artist",artist:seedArtist,title:"",trackId:""} : null, Math.max(8,Math.ceil(original.length/3)+4), exclude);
+      recs = generated.filter((t)=>!ids.has(t.id)&&!keys.has(key(t))).map((t)=>({...t,smartInserted:true}));
+    } catch { /* recommendations best-effort; still smart-shuffle local */ }
+
+    const working: Track[] = []; let recIdx=0; let since=0; let chunk=0; const sourceRest = source.slice(currentTrack?1:0); if(currentTrack) working.push(currentTrack);
+    for (let i=0;i<sourceRest.length;i++) { working.push(sourceRest[i]); since++; const target=2+(chunk%2); if(since>=target && recIdx<recs.length){ working.push(recs[recIdx++]); since=0; chunk++; } }
+    setQueue(working); setIndex(0); // currently playing track remains first; source order restored on off
+  }, [setIndex,setQueue]);
+
+  const setShuffleMode = useCallback((mode: ShuffleMode) => {
+    const prev=shuffleModeRef.current; if(prev===mode) return; shuffleModeRef.current=mode; localStorage.setItem("aurora.shuffleMode",mode); localStorage.setItem("aurora.shuffle",mode==="off"?"0":"1"); shuffleRef.current=mode!=="off"; setShuffleModeState(mode); setShuffleState(mode!=="off");
+    if(mode==="off") disableShuffle(); else if(mode==="normal") enableShuffle(); else void enableSmartShuffle();
+  }, [disableShuffle,enableShuffle,enableSmartShuffle]);
+
+  const toggleShuffle = useCallback(() => { setShuffleMode(shuffleModeRef.current==="off" ? "normal" : "off"); }, [setShuffleMode]);
 
   const cycleRepeat = useCallback(() => {
     setRepeatState((current) => {
@@ -762,8 +818,14 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       isPlaying,
       loading,
       shuffle,
+      shuffleMode,
+      setShuffleMode,
       repeat,
       volume,
+      lastVolume,
+      isMuted,
+      toggleMute,
+      setMuted,
       palette,
       isQueueOpen,
       playFrom,
@@ -796,8 +858,14 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       isPlaying,
       loading,
       shuffle,
+      shuffleMode,
+      setShuffleMode,
       repeat,
       volume,
+      lastVolume,
+      isMuted,
+      toggleMute,
+      setMuted,
       palette,
       isQueueOpen,
       playFrom,

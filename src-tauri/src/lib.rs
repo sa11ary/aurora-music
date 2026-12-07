@@ -1,6 +1,7 @@
 mod audio_proxy;
 mod auth;
 mod spotify;
+mod smart_playlists;
 mod sync;
 mod commands;
 mod demo;
@@ -120,6 +121,7 @@ pub fn run() {
             commands::set_cookies_path,
             commands::get_library,
             commands::get_playlist,
+            commands::album_for_track,
             commands::search_tracks,
             commands::resolve_track,
             commands::clear_audio_cache,
@@ -128,11 +130,21 @@ pub fn run() {
             commands::set_equalizer,
             commands::get_crossfade,
             commands::set_crossfade,
+            commands::get_volume_state,
+            commands::set_volume_state,
             commands::local_playlists,
             commands::local_create_playlist,
             commands::local_add_to_playlist,
+            commands::local_remove_from_playlist,
+            commands::local_replace_from_playlist,
+            commands::check_track,
+            commands::find_replacement,
             commands::record_listening,
+            commands::listening_events,
             commands::listening_stats,
+            smart_playlists::smart_playlists,
+            smart_playlists::smart_create_playlist,
+            smart_playlists::smart_playlist_tracks,
             commands::media_metadata,
             commands::media_playback,
             commands::media_progress,

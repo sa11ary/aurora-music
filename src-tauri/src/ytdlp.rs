@@ -484,6 +484,8 @@ pub async fn resolve(state: &AppState, video_id: &str) -> Result<String, String>
 
 // ---- Single-call `yt-dlp`: `ytsearch1:<query> --print id --print urls -f bestaudio/best` ----
 
+pub async fn check_youtube_id(state:&AppState,id:&str)->bool{ validate_id(id).is_ok() && run_get_url(state,&watch_url(id)).await.is_ok() }
+
 /// `yt-dlp` one-call resolution for Spotify / «Моя волна» / «Новые релизы» / `spotify::` tracks:
 /// `ytsearch1:<query> --print id --print urls -f bestaudio/best`, storing `video_id` in `search_cache`
 /// + direct stream in `stream_cache`. Fast `-g` style. `cache_key` alias `"artist::title"`.

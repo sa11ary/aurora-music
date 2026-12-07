@@ -7,6 +7,8 @@ export interface Track {
   duration: number;
   /** YouTube playlistItem id (`item.id`), required to delete from a playlist. */
   playlistItemId?: string | null;
+  /** «Умное перемешивание» temporary recommended insertion (not saved to source playlist). */
+  smartInserted?: boolean;
 }
 
 export interface Playlist {
@@ -50,7 +52,8 @@ export type View =
   | { type: "playlist"; id: string }
   | { type: "releases" }
   | { type: "artist"; name: string }
-  | { type: "stats" };
+  | { type: "stats" }
+  | { type: "smart" };
 
 export type Platform = "youtube" | "spotify";
 

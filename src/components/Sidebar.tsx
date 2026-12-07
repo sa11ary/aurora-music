@@ -92,7 +92,12 @@ export function Sidebar({
         })}
       </nav>
 
-      <div className="mt-7 flex items-center justify-between px-3">
+      {/* Smart playlists */}
+      <div className="mt-4 px-3 pb-1 text-[10px] font-semibold uppercase tracking-[0.16em] text-white/30">Умные плейлисты</div>
+      <button type="button" onClick={() => { onNavigate({ type: "smart" }); }} className="flex w-full items-center gap-2 rounded-lg border border-white/[0.08] bg-white/[0.03] px-2 py-[6px] text-[12px] font-medium text-white/70 transition-colors hover:bg-white/[0.07] hover:text-white"><Sparkles className="h-3.5 w-3.5 text-[#ff8fa6]" />Авто-плейлисты</button>
+      <button type="button" onClick={() => { onNavigate({ type: "smart" }); window.dispatchEvent(new Event("aurora:create-smart")); }} className="mt-1 flex w-full items-center gap-2 rounded-lg px-2 py-[6px] text-[12px] font-medium text-white/55 transition-colors hover:bg-white/[0.05] hover:text-white"><Plus className="h-3.5 w-3.5" />Создать умный плейлист</button>
+
+      <div className="mt-5 flex items-center justify-between px-3">
         <div className="flex items-center gap-2 text-[10.5px] font-semibold uppercase tracking-[0.16em] text-white/30">
           <Library className="h-3.5 w-3.5" />
           Медиатека

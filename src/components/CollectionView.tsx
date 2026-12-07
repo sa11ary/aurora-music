@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { motion } from "framer-motion";
-import { Clock3, Play, RefreshCw, Shuffle } from "lucide-react";
+import { Clock3, Play, RefreshCw, Shuffle, Stethoscope } from "lucide-react";
 import { usePlayer } from "../state/PlayerContext";
 import { useToast } from "../state/ToastContext";
 import { formatTotal, pluralTracks } from "../lib/format";
@@ -21,6 +21,7 @@ interface CollectionViewProps {
   progress?: { loaded: number; total: number | null } | null;
   removable?: boolean;
   onRemove?: (track: Track) => void;
+  onDoctor?: () => void;
   notice?: ReactNode;
 }
 
@@ -37,6 +38,7 @@ export function CollectionView({
   progress,
   removable = false,
   onRemove,
+  onDoctor,
   notice,
 }: CollectionViewProps) {
   const player = usePlayer();
@@ -185,6 +187,9 @@ export function CollectionView({
                 <Shuffle className={player.shuffle ? "h-3.5 w-3.5 text-[#ff6f8d]" : "h-3.5 w-3.5"} />
                 Перемешать
               </motion.button>
+              {onDoctor && (
+                <motion.button type="button" onClick={onDoctor} disabled={loading} className="flex h-11 items-center gap-1.5 rounded-full border border-white/15 bg-white/[0.05] px-4 text-[12px] font-medium text-white/80 disabled:opacity-40"><Stethoscope className="h-3.5 w-3.5" />Доктор плейлиста</motion.button>
+              )}
               {onRetry && (
                 <motion.button
                   type="button"

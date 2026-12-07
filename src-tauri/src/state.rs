@@ -50,9 +50,15 @@ pub struct AppConfig {
     pub crossfade: bool,
     #[serde(default = "default_crossfade_duration")]
     pub crossfade_duration: i32,
+    /// Remembered volume before Mute for Unmute restore.
+    #[serde(default = "default_last_volume")]
+    pub last_volume: f64,
+    #[serde(default)]
+    pub is_muted: bool,
 }
 
 fn default_crossfade_duration() -> i32 { 4 }
+fn default_last_volume() -> f64 { 0.75 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", default)]

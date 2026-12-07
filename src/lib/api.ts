@@ -16,6 +16,8 @@ export const api = {
   palette: (url: string) => invoke<RGB[]>("get_palette", { url }),
   clearCache: () => invoke<number>("clear_audio_cache"),
   invalidateStream: (videoId: string) => invoke<void>("invalidate_stream", { videoId }),
+  getVolumeState: () => invoke<{ lastVolume: number; isMuted: boolean }>("get_volume_state"),
+  setVolumeState: (lastVolume: number, isMuted: boolean) => invoke<void>("set_volume_state", { lastVolume, isMuted }),
   getCrossfade: () => invoke<{ crossfade: boolean; crossfadeDuration: number }>("get_crossfade"),
   setCrossfade: (crossfade: boolean, crossfadeDuration: number) => invoke<void>("set_crossfade", { crossfade, crossfadeDuration }),
   mediaMetadata: (payload: {
@@ -53,11 +55,20 @@ export const api = {
   getLyrics: (artist: string, title: string) => invoke<{ syncedLyrics?: string | null; plainLyrics?: string | null }>("get_lyrics", { artist, title }),
   installUpdate: (downloadUrl: string) => invoke<void>("install_update", { downloadUrl }),
   openUrl: (url: string) => invoke<void>("open_external", { url }),
+  albumForTrack: (artist: string, title: string) => invoke<string>("album_for_track", { artist, title }),
+  smartPlaylists: () => invoke<Playlist[]>("smart_playlists"),
+  smartCreatePlaylist: (rule: { name:string; days:number; minPlays:number; onlyLiked:boolean; artistFilter:string; limit:number; sort:string }) => invoke<Playlist>("smart_create_playlist", { name:rule.name, days:rule.days, min_plays:rule.minPlays, only_liked:rule.onlyLiked, artist_filter:rule.artistFilter, limit:rule.limit, sort:rule.sort }),
+  smartPlaylistTracks: (playlistId: string) => invoke<Track[]>("smart_playlist_tracks", { id: playlistId }),
   localPlaylists: () => invoke<Playlist[]>("local_playlists"),
   localCreatePlaylist: (title: string) => invoke<Playlist>("local_create_playlist", { title }),
   localAddToPlaylist: (playlistId: string, track: Track) => invoke<void>("local_add_to_playlist", { playlistId, track }),
-  recordListening: (payload: { artist: string; title: string; trackId: string; month: string; seconds: number; wave: boolean }) => invoke<void>("record_listening", payload),
+  localRemoveFromPlaylist: (playlistId: string, trackId: string) => invoke<void>("local_remove_from_playlist", { playlistId, trackId }),
+  localReplaceFromPlaylist: (playlistId: string, trackId: string, replacement: Track) => invoke<void>("local_replace_from_playlist", { playlistId, trackId, replacement }),
+  checkTrack: (track: Track) => invoke<boolean>("check_track", { trackId: track.id, artist: track.artist, title: track.title }),
+  findReplacement: (track: Track) => invoke<Track>("find_replacement", { trackId: track.id, artist: track.artist, title: track.title }),
+  recordListening: (payload: { artist: string; title: string; trackId: string; month: string; seconds: number; wave: boolean; kind?: "listening" | "skipped" | "completed" | "like" | string }) => invoke<void>("record_listening", { kind: "listening", ...payload }),
   listeningStats: (month: string) => invoke<ListeningStats>("listening_stats", { month }),
+  listeningEvents: () => invoke<ListeningEvent[]>("listening_events"),
   // «Моя волна» — бесплатный движок рекомендаций (без YouTube API квоты)
   waveGenerate: (filters: WaveFilters, seed: WaveSeed | null, count: number, exclude: string[]) =>
     invoke<Track[]>("wave_generate", { filters, seed, count, exclude }),
@@ -67,6 +78,8 @@ export const api = {
   waveReset: () => invoke<void>("wave_reset"),
   waveSetFilters: (filters: WaveFilters) => invoke<void>("wave_set_filters", { filters }),
 };
+
+export interface ListeningEvent { at:number; month:string; artist:string; title:string; trackId:string; seconds:number; wave:boolean; kind?:string; }
 
 export interface ListeningStats {
   month: string; totalTracks: number; totalSeconds: number; totalMinutes: number;

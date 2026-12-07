@@ -4,6 +4,7 @@ import { api, errorMessage, humanizeError } from "../lib/api";
 import { useLibrary } from "../state/LibraryContext";
 import { useToast } from "../state/ToastContext";
 import { CollectionView } from "./CollectionView";
+import { PlaylistDoctor } from "./PlaylistDoctor";
 import type { Track } from "../types";
 
 interface PlaylistProgress { playlist_id: string; loaded: number; total: number | null }
@@ -24,6 +25,7 @@ export function PlaylistView({ playlistId }: { playlistId: string }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [progress, setProgress] = useState<{ loaded: number; total: number | null } | null>(null);
+  const [doctorOpen, setDoctorOpen] = useState(false);
   const requestToken = useRef(0);
 
   const playlist = (platform === "spotify" ? spotifyLibrary : (library?.playlists ?? [])).find((item) => item.id === playlistId);
@@ -83,6 +85,7 @@ export function PlaylistView({ playlistId }: { playlistId: string }) {
   }, [playlistId, toast, load]);
 
   return (
+    <>
     <CollectionView
       kind="Плейлист"
       title={playlist?.title ?? "Плейлист"}
@@ -94,7 +97,10 @@ export function PlaylistView({ playlistId }: { playlistId: string }) {
       progress={progress}
       removable={isUserYtPlaylist}
       onRemove={onRemoveTrack}
+      onDoctor={() => setDoctorOpen(true)}
       onRetry={() => { if (platform === "spotify") void api.spotifyRefreshPlaylist(playlistId); void load(); }}
     />
+    {doctorOpen && <PlaylistDoctor playlistId={playlistId} tracks={tracks} kind="youtube" onClose={()=>{setDoctorOpen(false);void load();}} />}
+    </>
   );
 }

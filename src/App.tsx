@@ -10,6 +10,7 @@ import { MyWaveView } from "./components/MyWaveView";
 import { Spotlight } from "./components/Spotlight";
 import { ArtistView } from "./components/ArtistView";
 import { StatsView } from "./components/StatsView";
+import { SmartPlaylistsView } from "./components/SmartPlaylistsView";
 import { JamPanel } from "./components/JamPanel";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { useToast } from "./state/ToastContext";
@@ -131,6 +132,7 @@ function Shell() {
                 {view.type === "releases" && <NewReleasesView />}
                 {view.type === "artist" && <ArtistView name={view.name} />}
                 {view.type === "stats" && <StatsView />}
+                {view.type === "smart" && <SmartPlaylistsView />}
               </motion.div>
             </AnimatePresence>
           </div>

@@ -2,6 +2,7 @@ import { AnimatePresence, motion } from "framer-motion";
 import { ListMusic, Play, X } from "lucide-react";
 import clsx from "clsx";
 import { usePlayer } from "../state/PlayerContext";
+import { useEffect, useRef } from "react";
 import { formatTime } from "../lib/format";
 import { AddToPlaylist } from "./AddToPlaylist";
 import { Cover } from "./Cover";
@@ -9,6 +10,13 @@ import { Equalizer } from "./Equalizer";
 
 export function QueuePanel() {
   const player = usePlayer();
+  const activeRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!player.isQueueOpen) return;
+    const id = requestAnimationFrame(() => activeRef.current?.scrollIntoView({ behavior: "smooth", block: "center" }));
+    return () => cancelAnimationFrame(id);
+  }, [player.isQueueOpen, player.index]);
 
   return (
     <AnimatePresence>
@@ -84,6 +92,7 @@ export function QueuePanel() {
                 return (
                   <motion.div
                     key={`${track.id}-${index}`}
+                    ref={active ? activeRef : undefined}
                     role="button"
                     tabIndex={0}
                     onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); player.jumpTo(index); } }}
@@ -124,10 +133,10 @@ export function QueuePanel() {
                           active ? "text-[#ff7c98]" : "text-white/82",
                         )}
                       >
-                        {track.title}
+                        {track.title}{track.smartInserted ? <span className="ml-1 text-[#ff8fa6]" title="Рекомендовано Умным перемешиванием">✨</span> : null}
                       </div>
                       <div className="mt-0.5 truncate text-[10.5px] leading-tight text-white/38">
-                        {track.artist}
+                        {track.artist}{track.smartInserted ? <span className="ml-1 text-[#ff8fa6]">· рекомендация ✨</span> : ""}
                       </div>
                     </div>
                     <AddToPlaylist track={track} />

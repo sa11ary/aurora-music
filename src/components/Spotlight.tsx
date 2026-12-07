@@ -28,11 +28,11 @@ export function Spotlight({ onClose }: { onClose: () => void }) {
 
   // live Deezer `/search?q=&limit=8`, `/search/artist`; local filters are instant; debounce 200ms
   useEffect(() => {
-    let cancelled = false; const q = query.trim(); if (!q) { setRemoteTracks([]); setRemoteArtists([]); return; }
+    let cancelled = false; const controller = new AbortController(); const q = query.trim(); if (!q) { setRemoteTracks([]); setRemoteArtists([]); return; }
     const timer = setTimeout(() => { void (async () => {
-      try { const [tr, ar] = await Promise.all([ fetch(`https://api.deezer.com/search?q=${encodeURIComponent(q)}&limit=8`).then((r)=>r.json()), fetch(`https://api.deezer.com/search/artist?q=${encodeURIComponent(q)}&limit=8`).then((r)=>r.json()) ]); if (cancelled) return; setRemoteTracks(tr?.data ?? []); setRemoteArtists(ar?.data ?? []); } catch { /* silent */ }
+      try { const [tr, ar] = await Promise.all([ fetch(`https://api.deezer.com/search?q=${encodeURIComponent(q)}&limit=8`,{signal:controller.signal}).then((r)=>r.json()), fetch(`https://api.deezer.com/search/artist?q=${encodeURIComponent(q)}&limit=8`,{signal:controller.signal}).then((r)=>r.json()) ]); if (cancelled) return; setRemoteTracks(tr?.data ?? []); setRemoteArtists(ar?.data ?? []); } catch { /* silent */ }
     })(); }, 200);
-    return () => { cancelled = true; clearTimeout(timer); };
+    return () => { cancelled = true; controller.abort(); clearTimeout(timer); };
   }, [query]);
 
   const localItems = useMemo<Item[]>(() => {
