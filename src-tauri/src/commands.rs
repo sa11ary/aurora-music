@@ -127,9 +127,8 @@ pub async fn resolve_track(
 async fn resolve_spotify(state: &AppState, artist: &str, title: &str) -> Result<String, String> {
     let query = format!("{artist} - {title}");
     let cache_key = format!("{artist}::{title}");
-    // NO YouTube search.list (0 quota): resolve videoId via local yt-dlp + cache
-    let video_id = ytdlp::find_youtube_video_id(state, &cache_key, &query).await?;
-    ytdlp::resolve(state, &video_id).await
+    // NO YouTube API. Single `yt-dlp` call `ytsearch1... --print id --print urls` + caches (fast paths local/stream).
+    ytdlp::resolve_query_stream(state, &cache_key, &query).await
 }
 
 #[tauri::command]

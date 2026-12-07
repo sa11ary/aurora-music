@@ -95,6 +95,34 @@ impl Candidate {
     fn key(&self) -> String { norm_key(&self.artist, &self.title) }
 }
 
+/// Hard junk / karaoke / tribute / remix / live filter applied BEFORE YouTube search.
+pub const BLACKLISTED_WORDS: &[&str] = &[
+    "karaoke", "charttraxx", "prosource", "in the style of", "tribute", "cover", "made famous by",
+    "backing track", "ringtone", "slowed", "reverb", "nightcore", "sped up", "8d", "acapella",
+    "live", "reaction",
+];
+
+fn is_word_boundary(c: char) -> bool { c.is_alphanumeric() || c == '_' }
+
+fn contains_word(haystack: &str, word: &str) -> bool {
+    let hay = haystack.to_lowercase(); let needle = word.to_lowercase(); let mut offset = 0usize;
+    while let Some(pos) = hay[offset..].find(&needle) {
+        let abs = offset + pos; let end = abs + needle.len();
+        let before_ok = hay[..abs].chars().last().map(|c| !is_word_boundary(c)).unwrap_or(true);
+        let after_ok = hay[end..].chars().next().map(|c| !is_word_boundary(c)).unwrap_or(true);
+        if before_ok && after_ok { return true; }
+        offset = end.max(offset + 1); if offset >= hay.len() { break; }
+    }
+    false
+}
+
+pub fn is_blacklisted_candidate(artist: &str, title: &str, language_filter: &str) -> bool {
+    let hay = format!("{artist} {title}").to_lowercase();
+    if BLACKLISTED_WORDS.iter().any(|w| { if w.contains(' ') { hay.contains(w) } else { contains_word(&hay, w) } }) { return true; }
+    if contains_word(&hay, "instrumental") && language_filter != "Без слов" { return true; }
+    false
+}
+
 fn norm_key(artist: &str, title: &str) -> String {
     format!("{}::{}", artist.trim().to_lowercase(), title.trim().to_lowercase())
 }
@@ -129,6 +157,7 @@ pub fn save_profile(state: &AppState, profile: &WaveProfile) -> Result<(), Strin
 struct Taste {
     artists: Vec<String>,                 // ordered, liked first
     known: HashSet<String>,               // artist keys seen anywhere
+    known_tracks: HashSet<String>,        // normalized artist::title seen anywhere
     liked_artists: HashSet<String>,       // artist keys liked
     liked_track_keys: HashSet<String>,
 }
@@ -147,18 +176,18 @@ fn collect_taste(state: &AppState, profile: &WaveProfile) -> Taste {
 
     // liked from local profile
     for a in &profile.liked_artists { add_artist(&mut taste, a, true); }
-    for t in &profile.liked_tracks { add_artist(&mut taste, &t.artist, true); taste.liked_track_keys.insert(norm_key(&t.artist, &t.title)); }
+    for t in &profile.liked_tracks { add_artist(&mut taste, &t.artist, true); let k = norm_key(&t.artist, &t.title); taste.liked_track_keys.insert(k.clone()); taste.known_tracks.insert(k); }
 
     // cached library (YouTube + Spotify), no extra network / no YouTube quota.
     if let Some(lib) = state.get_cached_library() {
-        for t in &lib.liked { add_artist(&mut taste, &t.artist, true); }
+        for t in &lib.liked { add_artist(&mut taste, &t.artist, true); taste.liked_track_keys.insert(norm_key(&t.artist, &t.title)); taste.known_tracks.insert(norm_key(&t.artist, &t.title)); }
         for pl in &lib.playlists {
             if let Some(cache) = state.get_cached_playlist(&pl.id) {
-                for t in &cache.tracks { add_artist(&mut taste, &t.artist, false); }
+                for t in &cache.tracks { add_artist(&mut taste, &t.artist, false); taste.known_tracks.insert(norm_key(&t.artist, &t.title)); }
             }
             // Spotify cached playlists live under `spotify_<id>`.
             if let Some(cache) = state.get_cached_playlist(&format!("spotify_{}", pl.id)) {
-                for t in &cache.tracks { add_artist(&mut taste, &t.artist, false); }
+                for t in &cache.tracks { add_artist(&mut taste, &t.artist, false); taste.known_tracks.insert(norm_key(&t.artist, &t.title)); }
             }
         }
     }
@@ -421,6 +450,21 @@ pub async fn wave_generate(
     // Spotify recommendations / related artists if OAuth
     spotify_recommendations(&state, &shuffled_seeds, &mut pool).await;
 
+    // Language-specific fillers: Russian artists/tags; instrumental/lo-fi/ambient/phonk/classical.
+    if filters.language == "На русском" {
+        for q in ["русский", "русская музыка", "russian"] {
+            let qenc = url::form_urlencoded::byte_serialize(q.as_bytes()).collect::<String>();
+            if let Some(j) = deezer_get(&client, &format!("{DEEZER_API}/search?q={qenc}&limit=30")).await { collect_array(&j, &mut pool); }
+        }
+    }
+    if filters.language == "Без слов" {
+        // remove `instrumental` hard-filter already applied; query instrumental + lo-fi + ambient + phonk + classical
+        for q in ["instrumental", "lo-fi", "ambient", "phonk", "classical instrumental"] {
+            let qenc = url::form_urlencoded::byte_serialize(q.as_bytes()).collect::<String>();
+            if let Some(j) = deezer_get(&client, &format!("{DEEZER_API}/search?q={qenc}&limit=25")).await { collect_array(&j, &mut pool); }
+        }
+    }
+
     // fallback if nothing gathered (empty library / no taste / offline-ish)
     if pool.len() < want {
         deezer_chart(&client, &mut pool).await;
@@ -429,6 +473,10 @@ pub async fn wave_generate(
     }
 
     // ---- filter + weight ----
+    // Hard blacklist junk / karaoke / tribute / remix / live BEFORE any YouTube search.
+    let pool_lang = filters.language.clone();
+    let mut pool = pool;
+    pool.retain(|c| !is_blacklisted_candidate(&c.artist, &c.title, &pool_lang));
     let mut exclude_keys: HashSet<String> = exclude.unwrap_or_default().into_iter().collect();
     exclude_keys.extend(recently_played_keys(&profile));
     exclude_keys.extend(disliked_keys(&profile));
@@ -448,8 +496,9 @@ pub async fn wave_generate(
 
         // character
         match character {
-            "Любимое" => { if !taste.liked_artists.contains(&artist_key(&c.artist)) && !taste.liked_track_keys.contains(&key) { continue; } }
-            "Незнакомое" => { if taste.known.contains(&artist_key(&c.artist)) { continue; } }
+            // handled as 80% known + 20% similar after scoring; don't drop similar here
+            "Любимое" => {}
+            "Незнакомое" => { if taste.known.contains(&artist_key(&c.artist)) || taste.known_tracks.contains(&key) { continue; } }
             _ => {}
         }
         if !passes_language(&c, &filters.language) { continue; }
@@ -483,7 +532,24 @@ pub async fn wave_generate(
     scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
 
     // take top, then shuffle within a window for variety ("infinite" but fresh)
-    let mut pool_top: Vec<Candidate> = scored.into_iter().take(want * 2).map(|(_, c)| c).collect();
+    let mut pool_top: Vec<Candidate>;
+    if character == "Любимое" {
+        // 80% from user's playlists + liked, 20% similar; fill from the rest.
+        let mut known: Vec<Candidate> = Vec::new(); let mut similar: Vec<Candidate> = Vec::new();
+        for (_, c) in scored {
+            let key = c.key();
+            if taste.liked_artists.contains(&artist_key(&c.artist)) || taste.liked_track_keys.contains(&key) || taste.known_tracks.contains(&key) { known.push(c); } else { similar.push(c); }
+        }
+        let known_quota = (want * 4) / 5; let similar_quota = want - known_quota;
+        let mut known_take: Vec<Candidate> = known.into_iter().take(known_quota * 2).collect();
+        let mut similar_take: Vec<Candidate> = similar.into_iter().take(similar_quota * 2).collect();
+        known_take.truncate(known_quota); similar_take.truncate(similar_quota);
+        // fill remaining slots from whichever side has extras
+        pool_top = known_take; pool_top.extend(similar_take);
+        if pool_top.len() < want * 2 { /* top-up happens after shuffle trim */ }
+    } else {
+        pool_top = scored.into_iter().take(want * 2).map(|(_, c)| c).collect();
+    }
     {
         let mut rng = rand::thread_rng();
         use rand::seq::SliceRandom;

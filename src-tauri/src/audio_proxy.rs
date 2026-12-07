@@ -79,11 +79,12 @@ async fn handle(client: Client, sock: &mut tokio::net::TcpStream) -> Result<(), 
     let content_type = res.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("audio/mpeg").to_string();
     let content_range = res.headers().get(reqwest::header::CONTENT_RANGE).and_then(|v| v.to_str().ok()).map(|s| s.to_string());
     let accept_ranges = res.headers().get(reqwest::header::ACCEPT_RANGES).and_then(|v| v.to_str().ok()).unwrap_or("bytes").to_string();
-    let bytes = res.bytes().await.map_err(|e| e.to_string())?.to_vec();
+    let content_length = res.content_length(); // forward when known; stream chunks as they arrive
+    let stream = res.bytes_stream();           // reqwest `bytes_stream()`, not full-file memory
 
     let mut extra = vec![("Accept-Ranges".to_string(), accept_ranges)];
     if let Some(cr) = content_range { extra.push(("Content-Range".to_string(), cr)); }
-    respond(sock, if status == 206 { 206 } else { status }, &content_type, &bytes, extra).await;
+    respond_stream(sock, if status == 206 { 206 } else { status }, &content_type, stream, content_length, extra).await;
     Ok(())
 }
 
@@ -96,4 +97,29 @@ async fn respond(sock: &mut tokio::net::TcpStream, status: u16, content_type: &s
     for (k, v) in extra { head.push_str(&format!("{k}: {v}\r\n")); }
     head.push_str("\r\n");
     let _ = sock.write_all(head.as_bytes()).await; let _ = sock.write_all(body).await; let _ = sock.flush().await;
+}
+
+
+async fn respond_stream(
+    sock: &mut tokio::net::TcpStream,
+    status: u16,
+    content_type: &str,
+    mut stream: impl futures_util::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Unpin,
+    content_length: Option<u64>,
+    extra: Vec<(String, String)>,
+) {
+    use futures_util::StreamExt;
+    let reason = match status { 200 => "OK", 204 => "No Content", 206 => "Partial Content", 400 => "Bad Request", 404 => "Not Found", _ => "OK" };
+    let mut head = format!("HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Expose-Headers: Content-Range, Accept-Ranges, Content-Length\r\nConnection: close\r\n");
+    if let Some(len) = content_length { head.push_str(&format!("Content-Length: {len}\r\n")); }
+    for (k, v) in extra { head.push_str(&format!("{k}: {v}\r\n")); }
+    head.push_str("\r\n");
+    let _ = sock.write_all(head.as_bytes()).await;
+    while let Some(chunk) = stream.next().await {
+        match chunk {
+            Ok(bytes) => { let _ = sock.write_all(&bytes).await; }
+            Err(_) => break,
+        }
+    }
+    let _ = sock.flush().await;
 }

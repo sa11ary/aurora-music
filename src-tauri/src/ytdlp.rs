@@ -323,6 +323,64 @@ fn on_extract_error(state: &AppState, video_id: &str) {
 
 pub fn normalize_query(q: &str) -> String { q.trim().to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ") }
 
+/// Strip `(...)`, `[...]`, `feat.`, `ft.`, `remastered`, `radio edit`, `single version`, `explicit`.
+pub fn clean_track_title(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    // remove bracketed segments
+    let mut out = String::with_capacity(s.len());
+    let mut depth = 0i32; let mut square = 0i32;
+    for c in s.drain(..) {
+        match c {
+            '(' => { depth += 1; }
+            ')' => { if depth > 0 { depth -= 1; } }
+            '[' => { square += 1; }
+            ']' => { if square > 0 { square -= 1; } }
+            _ => { if depth == 0 && square == 0 { out.push(c); } }
+        }
+    }
+    s = out;
+    let lower = s.to_lowercase();
+    for marker in ["feat.", "ft.", "feat ", "ft ", "remastered", "radio edit", "single version", "explicit"] {
+        if let Some(pos) = lower.find(marker) { s.truncate(pos); break; } // recompute lower once; first marker wins
+    }
+    // recompute (break above only checks first `lower`; loop robustly)
+    loop {
+        let lower = s.to_lowercase(); let mut hit: Option<usize> = None;
+        for marker in ["feat.", "ft.", "feat ", "ft ", "remastered", "radio edit", "single version", "explicit"] {
+            if let Some(pos) = lower.find(marker) { hit = Some(match hit { Some(h) => h.min(pos), None => pos }); }
+        }
+        if let Some(pos) = hit { s.truncate(pos); } else { break; }
+    }
+    // tidy leftover separators
+    let cleaned: Vec<&str> = s.trim().trim_matches(['-', '–', '—', ':', ',']).trim().split_whitespace().collect();
+    cleaned.join(" ")
+}
+
+fn sanitize_plain(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() { if c.is_alphanumeric() || c.is_whitespace() || c == '-' { out.push(c); } else { out.push(' '); } }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn primary_artist(artist: &str) -> String {
+    let mut a = artist.trim().to_string();
+    for sep in [",", "&", " feat.", " ft.", " Feat.", " Ft.", " / ", " x ", " X ", ";"] { if let Some(pos) = a.find(sep) { a.truncate(pos); } }
+    sanitize_plain(a.trim())
+}
+
+/// First + fallback query shaping. `query` = `"<artist> - <title>"`.
+pub fn query_attempts(query: &str) -> Vec<String> {
+    let query = query.trim();
+    if let Some((artist, title)) = query.split_once(" - ") {
+        let artist = artist.trim(); let title = clean_track_title(title);
+        let first = format!("{artist} - {title} audio");
+        let second = sanitize_plain(&format!("{} {title}", primary_artist(artist)));
+        let mut attempts = vec![first]; if !second.trim().is_empty() && !attempts.contains(&second) { attempts.push(second); } attempts
+    } else {
+        let cleaned = clean_track_title(query); let mut attempts = vec![format!("{cleaned} audio")]; let simple = sanitize_plain(&cleaned); if !simple.is_empty() && !attempts.contains(&simple) { attempts.push(simple); } attempts
+    }
+}
+
 fn read_search_cache(state: &AppState) -> std::collections::HashMap<String, String> {
     std::fs::read_to_string(search_cache_path(state)).ok().and_then(|r| serde_json::from_str(&r).ok()).unwrap_or_default()
 }
@@ -424,6 +482,61 @@ pub async fn resolve(state: &AppState, video_id: &str) -> Result<String, String>
     Ok(crate::audio_proxy::proxied_or_direct(&url))
 }
 
+// ---- Single-call `yt-dlp`: `ytsearch1:<query> --print id --print urls -f bestaudio/best` ----
+
+/// `yt-dlp` one-call resolution for Spotify / «Моя волна» / «Новые релизы» / `spotify::` tracks:
+/// `ytsearch1:<query> --print id --print urls -f bestaudio/best`, storing `video_id` in `search_cache`
+/// + direct stream in `stream_cache`. Fast `-g` style. `cache_key` alias `"artist::title"`.
+pub async fn resolve_query_stream(state: &AppState, cache_key: &str, query: &str) -> Result<String, String> {
+    // local cached audio first (0 ms), then stream cache
+    if let Some(vid) = find_search(state, cache_key, query) {
+        if let Some(p) = find_cached_audio(state, &vid) { return Ok(p); }
+        if let Some(url) = stream_cache_get(state, &vid) { spawn_local_download(state, &vid); return Ok(crate::audio_proxy::proxied_or_direct(&url)); }
+        return resolve(state, &vid).await; // id known, need stream
+    }
+
+    let _binary = ensure_binary(state, None).await.ok_or("YTDLP_MISSING")?;
+    let attempts = query_attempts(query); let nkey = normalize_query(query); let akey = normalize_query(cache_key);
+    let mut last_err = String::new();
+
+    for attempt in attempts {
+        let search_arg = format!("ytsearch1:{attempt}");
+        let mut cmd = ytdlp_command(); apply_fast_flags(&mut cmd);
+        let output = match tokio::time::timeout(Duration::from_secs(12), cmd
+            .arg(&search_arg).arg("--print").arg("id").arg("--print").arg("urls").arg("--skip-download")
+            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true)
+            .output()).await { Ok(Ok(o)) => o, Ok(Err(e)) => { last_err = e.to_string(); continue; } Err(_) => { last_err = "timeout".into(); continue; } };
+        if !output.status.success() { last_err = String::from_utf8_lossy(&output.stderr).to_string(); continue; }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut lines = stdout.lines().map(|l| l.trim()).filter(|l| !l.is_empty());
+        let video_id = lines.next().unwrap_or("").trim().to_string();
+        let stream_url = lines.next().unwrap_or("").trim().to_string();
+        if video_id.is_empty() || stream_url.is_empty() { continue; }
+        if validate_id(&video_id).is_err() { continue; }
+
+        // write search_cache + legacy + stream_cache
+        let mut search = read_search_cache(state); search.insert(nkey.clone(), video_id.clone()); search.insert(akey.clone(), video_id.clone()); write_search_cache(state, &search);
+        let legacy_path = app_data_of(state).join("spotify_to_youtube.json");
+        if let Ok(raw)=std::fs::read_to_string(&legacy_path) { if let Ok(mut legacy)=serde_json::from_str::<std::collections::HashMap<String,String>>(&raw){ legacy.insert(cache_key.to_string(),video_id.clone()); if let Ok(j)=serde_json::to_string(&legacy){let _=std::fs::write(legacy_path,j);} } }
+        stream_cache_put(state, &video_id, &stream_url);
+        spawn_local_download(state, &video_id);
+        return Ok(crate::audio_proxy::proxied_or_direct(&stream_url));
+    }
+
+    on_extract_error(state, &akey);
+    Err(if last_err.is_empty() { format!("Не найдено на YouTube: {query}") } else { last_err })
+}
+
+fn find_search(state: &AppState, cache_key: &str, query: &str) -> Option<String> {
+    let search = read_search_cache(state); let nkey = normalize_query(query); let akey = normalize_query(cache_key);
+    if let Some(hit)=search.get(&nkey){ if !hit.is_empty(){return Some(hit.clone());} }
+    if let Some(hit)=search.get(&akey){ if !hit.is_empty(){return Some(hit.clone());} }
+    // legacy
+    let legacy_path=app_data_of(state).join("spotify_to_youtube.json");
+    if let Ok(raw)=std::fs::read_to_string(legacy_path){ if let Ok(legacy)=serde_json::from_str::<std::collections::HashMap<String,String>>(&raw){ if let Some(hit)=legacy.get(cache_key){ if !hit.is_empty(){return Some(hit.clone());} } } }
+    None
+}
+
 pub fn clear_cache(state: &AppState) -> Result<f64, String> {
     let freed = state.cache_size_mb();
     let cache_dir = audio_cache_dir(state);
@@ -485,14 +598,18 @@ pub async fn find_youtube_video_id(state: &crate::state::AppState, cache_key: &s
     if let Some(hit) = search.get(&normalize_query(cache_key)) { if !hit.is_empty() { return Ok(hit.clone()); } }
 
     let _binary = ensure_binary(state, None).await.ok_or("YTDLP_MISSING")?;
-    let search_arg = format!("ytsearch1:{query}");
-    let mut cmd = ytdlp_command();
-    apply_fast_flags(&mut cmd);
-    let output = cmd
-        .arg(&search_arg).arg("--get-id").arg("--skip-download")
-        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
-        .output().await.map_err(|e| e.to_string())?;
-    let id = String::from_utf8_lossy(&output.stdout).trim().lines().next().unwrap_or("").trim().to_string();
+
+    let mut id = String::new();
+    for attempt in query_attempts(query) {
+        let search_arg = format!("ytsearch1:{attempt}");
+        let mut cmd = ytdlp_command(); apply_fast_flags(&mut cmd);
+        let output = match tokio::time::timeout(Duration::from_secs(10), cmd
+            .arg(&search_arg).arg("--print").arg("id").arg("--skip-download")
+            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
+            .output()).await { Ok(Ok(o)) => o, _ => continue };
+        let got = String::from_utf8_lossy(&output.stdout).trim().lines().next().unwrap_or("").trim().to_string();
+        if !got.is_empty() { id = got; break; }
+    }
     if id.is_empty() { return Err(format!("Не найдено на YouTube: {query}")); }
 
     // write search_cache.json (normalized query -> id) + legacy spotify_to_youtube.json

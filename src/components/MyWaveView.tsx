@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 import { motion } from "framer-motion";
-import { Heart, Pause, Play, RefreshCw, ThumbsDown } from "lucide-react";
+import { Heart, Pause, Play, RefreshCw, Repeat, ThumbsDown } from "lucide-react";
 import { usePlayer } from "../state/PlayerContext";
 import { useWave, CHARACTERS, MOODS, ACTIVITIES, LANGUAGES } from "../state/WaveContext";
 import { WaveCanvas } from "./WaveCanvas";
@@ -64,10 +64,12 @@ export function MyWaveView() {
               onClick={() => player.toggle()}
               whileHover={{ scale: 1.06 }}
               whileTap={{ scale: 0.94 }}
-              className="liquid-glass pointer-events-auto flex h-20 w-20 items-center justify-center rounded-full border border-white/25 shadow-[0_16px_48px_rgba(0,0,0,0.5)]"
+              className={"liquid-glass pointer-events-auto flex items-center justify-center rounded-full border border-white/25 shadow-[0_16px_48px_rgba(0,0,0,0.5)] " + (wave.adjusting ? "h-20 min-w-[180px] px-4" : "h-20 w-20")}
               style={{ boxShadow: `0 0 60px ${wave.waveColor}55` }}
             >
-              {player.loading ? (
+              {wave.adjusting ? (
+                <span className="flex items-center gap-1.5 text-[11px] font-semibold text-white"><RefreshCw className="h-4 w-4 animate-spin" />Подстраиваем волну...</span>
+              ) : player.loading ? (
                 <div className="h-7 w-7 animate-spin rounded-full border-2 border-white/30 border-t-white" />
               ) : player.isPlaying ? (
                 <Pause className="h-8 w-8 fill-current text-white" />
@@ -118,6 +120,25 @@ export function MyWaveView() {
             Настроение / занятие / BPM — эвристики по открытым метаданным Deezer (+ Spotify при OAuth); язык определяется по алфавиту. Поток строится без YouTube API и воспроизводится локально через yt-dlp.
           </p>
         </div>
+
+        {/* Недавно играло в волне */}
+        {wave.recentlyPlayed.length > 0 && (
+          <div className="liquid-glass-inner mt-3 w-full rounded-[22px] p-4">
+            <div className="mb-2 text-[13px] font-semibold text-white/85">Недавно играло в волне</div>
+            <div className="flex flex-col gap-1">
+              {wave.recentlyPlayed.slice(0, 8).map((t, i) => (
+                <div key={`${t.artist}-${t.title}-${i}`} className="flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 hover:bg-white/[0.05]">
+                  <button type="button" onClick={() => wave.replayRecent(t.artist, t.title)} className="min-w-0 flex-1 text-left">
+                    <div className="truncate text-[12.5px] font-medium text-white/85">{t.title}</div>
+                    <div className="truncate text-[11px] text-white/45">{t.artist}</div>
+                  </button>
+                  <button type="button" aria-label="Лайк" onClick={() => wave.likeRecent(t.artist, t.title)} className="flex h-7 w-7 items-center justify-center rounded-full text-white/55 hover:bg-white/[0.08] hover:text-[#ff6f8d]">❤️</button>
+                  <button type="button" aria-label="Повторный запуск" onClick={() => wave.replayRecent(t.artist, t.title)} className="flex h-7 w-7 items-center justify-center rounded-full text-white/55 hover:bg-white/[0.08] hover:text-white"><Repeat className="h-3.5 w-3.5" /></button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

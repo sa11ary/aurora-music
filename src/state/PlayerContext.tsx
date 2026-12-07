@@ -24,6 +24,12 @@ function isHttpUrl(s: string): boolean { return /^https?:\/\//i.test(s); }
 /** Local file -> Tauri asset protocol; direct stream URLs pass through untouched. */
 function toAudioSrc(path: string): string { return isHttpUrl(path) ? path : convertFileSrc(path); }
 
+async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try { return await Promise.race([promise, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("timeout")), ms); })]); }
+  finally { if (timer) clearTimeout(timer); }
+}
+
 /** Fisher–Yates shuffle: returns a new array; every permutation equally likely; no repeats. */
 function fisherYates<T>(input: T[]): T[] {
   const result = input.slice();
@@ -108,6 +114,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const [audioEl, setAudioEl] = useState<HTMLAudioElement | null>(null);
   const resolvedRef = useRef(new Map<string, string>());
   const retryStreamRef = useRef<Set<string>>(new Set());
+  const skippedTrackIds = useRef<Set<string>>(new Set()); // «Моя волна» silently skipped (session)
   const loadToken = useRef(0);
 
   const [track, setTrackState] = useState<Track | null>(null);
@@ -232,7 +239,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       try {
         let path = resolvedRef.current.get(nextTrack.id);
         if (!path) {
-          path = await api.resolve(nextTrack.id);
+          const resolvePromise = api.resolve(nextTrack.id);
+          path = waveModeRef.current ? await withTimeout(resolvePromise, 5000) : await resolvePromise; // wave mode: max 5s
           // only cache local file paths for 0ms repeat; streams are re-resolved (TTL) + local fallback
           if (!isHttpUrl(path)) resolvedRef.current.set(nextTrack.id, path);
         }
@@ -241,7 +249,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         audio.src = toAudioSrc(path);
         audio.volume = volumeRef.current;
         audio.currentTime = 0;
-        await audio.play();
+        const playPromise = audio.play();
+        if (waveModeRef.current) { await withTimeout(playPromise, 5000); } else { await playPromise; } // wave mode: max 5s
         if (token !== loadToken.current) {
           audio.pause();
           return;
@@ -267,12 +276,30 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         })();
       } catch (error) {
         if (token !== loadToken.current) return;
-        setLoading(false);
-        setPlaying(false);
-        toastRef.current(humanizeError(errorMessage(error)), "error");
+        setLoading(false); setPlaying(false);
+
+        if (waveModeRef.current) {
+          // silently skip in «Моя волна» + background prefetch: no red toasts,
+          // no `Не найдено на YouTube` / `Не удалось получить аудио`, instantly next preloaded.
+          skippedTrackIds.current.add(nextTrack.id);
+          const failedId = nextTrack.id;
+          const current = queueRef.current.slice(); const i = current.findIndex((t) => t.id === failedId);
+          if (i >= 0) current.splice(i, 1); setQueue(current);
+          const available = current.filter((t) => !skippedTrackIds.current.has(t.id));
+          if (available.length > 0) {
+            const at = i >= 0 ? i : indexRef.current; const target = current[Math.min(at, current.length - 1)] ?? current[0];
+            const pick = (target && !skippedTrackIds.current.has(target.id)) ? target : available[0];
+            setIndex(current.indexOf(pick)); void loadAndPlay(pick); return;
+          }
+          void waveMoreRef.current?.(); return; // ask wave engine for more; never toast
+        }
+
+        const msg = humanizeError(errorMessage(error));
+        if (/Не найдено на YouTube|Не удалось получить аудио|timeout/.test(msg)) { skippedTrackIds.current.add(nextTrack.id); return; }
+        toastRef.current(msg, "error");
       }
     },
-    [setDuration, setLoading, setPalette, setPlaying, setProgress, setTrack],
+    [setDuration, setLoading, setPalette, setPlaying, setProgress, setTrack, setQueue, setIndex],
   );
 
   const playFrom = useCallback(
@@ -490,8 +517,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     const onEnded = () => endedRef.current();
     const onError = () => {
       if (!audio.src) return;
-      setLoading(false);
-      setPlaying(false);
+      setLoading(false); setPlaying(false);
+      if (waveModeRef.current) return; // silently skip; `loadAndPlay` handles advance + no toast
       const t = trackRef.current;
       // cached stream link may have expired -> delete stream_cache entry + refetch fresh once
       if (t && isHttpUrl(audio.src) && !retryStreamRef.current.has(t.id)) {
@@ -666,7 +693,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     }
   }, [loadAndPlay, setIndex, setQueue]);
 
-  const setWaveMode = useCallback((on: boolean) => { waveModeRef.current = on; }, []);
+  const setWaveMode = useCallback((on: boolean) => { waveModeRef.current = on; if (on) skippedTrackIds.current.clear(); }, []);
   const setWaveMore = useCallback((handler: (() => void) | null) => { waveMoreRef.current = handler; }, []);
 
   const addNext = useCallback((track: Track) => {
