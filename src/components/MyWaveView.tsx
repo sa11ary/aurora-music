@@ -1,10 +1,10 @@
-import { useEffect } from "react";
 import { motion } from "framer-motion";
-import { Heart, Pause, Play, RefreshCw, Repeat, ThumbsDown } from "lucide-react";
+import { Heart, Pause, Play, RefreshCw, Repeat, ThumbsDown, Waves } from "lucide-react";
 import { usePlayer } from "../state/PlayerContext";
 import { useWave, CHARACTERS, MOODS, ACTIVITIES, LANGUAGES } from "../state/WaveContext";
 import { WaveCanvas } from "./WaveCanvas";
 import { AddToPlaylist } from "./AddToPlaylist";
+import { ArtistLinks } from "./ArtistLinks";
 import { Cover } from "./Cover";
 
 function Chip({ active, onClick, children }: { active: boolean; onClick: () => void; children: React.ReactNode }) {
@@ -36,13 +36,19 @@ export function MyWaveView() {
   const player = usePlayer();
   const wave = useWave();
 
-  // ensure stream starts when opening the section (if not already)
-  useEffect(() => {
-    if (!wave.running) void wave.startWave(wave.seed ?? null);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  // No autoplay on opening the tab: the wave starts only after an explicit Play.
+  // A track that is already playing (from a playlist) is never interrupted.
+  const track = wave.running ? player.track : null;
 
-  const track = player.track;
+  const onMainButton = () => {
+    if (!wave.running) { void wave.startWave(wave.seed ?? null); return; }
+    player.toggle();
+  };
+
+  const applyFilter = (next: Parameters<typeof wave.setFilters>[0]) => {
+    wave.setFilters(next);
+    if (wave.running) void wave.shake();
+  };
 
   return (
     <div className="scroll-area h-full overflow-y-auto px-8 pb-10 pt-6">
@@ -61,15 +67,17 @@ export function MyWaveView() {
           <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center px-6 text-center">
             <motion.button
               type="button"
-              aria-label={player.isPlaying ? "Пауза" : "Моя волна"}
-              onClick={() => player.toggle()}
+              aria-label={wave.running && player.isPlaying ? "Пауза" : "Запустить Мою волну"}
+              onClick={onMainButton}
               whileHover={{ scale: 1.06 }}
               whileTap={{ scale: 0.94 }}
-              className={"liquid-glass pointer-events-auto flex items-center justify-center rounded-full border border-white/25 shadow-[0_16px_48px_rgba(0,0,0,0.5)] " + (wave.adjusting ? "h-20 min-w-[180px] px-4" : "h-20 w-20")}
+              className={"liquid-glass pointer-events-auto flex items-center justify-center rounded-full border border-white/25 shadow-[0_16px_48px_rgba(0,0,0,0.5)] " + (wave.adjusting ? "h-20 min-w-[210px] px-5" : wave.running ? "h-20 w-20" : "h-20 min-w-[190px] px-5")}
               style={{ boxShadow: `0 0 60px ${wave.waveColor}55` }}
             >
               {wave.adjusting ? (
-                <span className="flex items-center gap-1.5 text-[11px] font-semibold text-white"><RefreshCw className="h-4 w-4 animate-spin" />Подстраиваем волну...</span>
+                <span className="flex items-center gap-1.5 text-[11px] font-semibold text-white"><RefreshCw className="h-4 w-4 animate-spin" />Перестраиваем волну...</span>
+              ) : !wave.running ? (
+                <span className="flex items-center gap-2 text-[14px] font-semibold text-white"><Waves className="h-5 w-5" />Моя волна <Play className="h-4 w-4 fill-current" /></span>
               ) : player.loading ? (
                 <div className="h-7 w-7 animate-spin rounded-full border-2 border-white/30 border-t-white" />
               ) : player.isPlaying ? (
@@ -83,15 +91,15 @@ export function MyWaveView() {
               {track?.cover ? <Cover src={track.cover} trackId={track.id} alt={track.title} className="h-11 w-11 shrink-0" rounded="rounded-lg" /> : null}
               <div className="min-w-0 text-left">
                 <div className="truncate text-[15px] font-semibold text-white">{track?.title ?? "Моя волна"}</div>
-                <div className="truncate text-[12.5px] text-white/55">{track?.artist ?? "Нажмите Play"}</div>
+                <div className="truncate text-[12.5px] text-white/55">{track ? <ArtistLinks artist={track.artist} title={track.title} /> : "Нажмите Play, чтобы запустить поток"}</div>
               </div>
             </div>
 
             <div className="pointer-events-auto mt-3 flex items-center gap-2">
-              <motion.button type="button" aria-label="Лайк" title="Лайк" onClick={wave.likeCurrent} whileTap={{ scale: 0.88 }} className="liquid-glass-inner flex h-11 w-11 items-center justify-center rounded-full text-white/80 hover:text-[#ff6f8d]"><Heart className="h-5 w-5" /></motion.button>
+              <motion.button type="button" aria-label="Лайк" title="Лайк" onClick={wave.likeCurrent} disabled={!wave.running || !player.track} whileTap={{ scale: 0.88 }} className="liquid-glass-inner flex h-11 w-11 items-center justify-center rounded-full text-white/80 hover:text-[#ff6f8d] disabled:opacity-40"><Heart className="h-5 w-5" /></motion.button>
               {track && <AddToPlaylist track={track} />}
-              <motion.button type="button" aria-label="Не нравится / Пропустить" title="Не нравится" onClick={wave.dislikeCurrent} whileTap={{ scale: 0.88 }} className="liquid-glass-inner flex h-11 w-11 items-center justify-center rounded-full text-white/80 hover:text-red-300"><ThumbsDown className="h-5 w-5" /></motion.button>
-              <motion.button type="button" aria-label="Встряхнуть волну" title="Встряхнуть волну" onClick={() => void wave.shake()} whileTap={{ scale: 0.88 }} className="liquid-glass-inner flex h-11 items-center gap-1.5 rounded-full px-4 text-[12.5px] font-semibold text-white/85 hover:text-white"><RefreshCw className={wave.loadingMore ? "h-4 w-4 animate-spin" : "h-4 w-4"} />Встряхнуть волну</motion.button>
+              <motion.button type="button" aria-label="Не нравится / Пропустить" title="Не нравится" onClick={wave.dislikeCurrent} disabled={!wave.running || !player.track} whileTap={{ scale: 0.88 }} className="liquid-glass-inner flex h-11 w-11 items-center justify-center rounded-full text-white/80 hover:text-red-300 disabled:opacity-40"><ThumbsDown className="h-5 w-5" /></motion.button>
+              <motion.button type="button" aria-label="Встряхнуть волну" title="Встряхнуть волну" onClick={() => void wave.shake()} whileTap={{ scale: 0.88 }} className="liquid-glass-inner flex h-11 items-center gap-1.5 rounded-full px-4 text-[12.5px] font-semibold text-white/85 hover:text-white"><RefreshCw className={wave.loadingMore || wave.adjusting ? "h-4 w-4 animate-spin" : "h-4 w-4"} />Встряхнуть волну</motion.button>
             </div>
           </div>
         </div>
@@ -106,20 +114,23 @@ export function MyWaveView() {
           </div>
 
           <Group title="По характеру">
-            {CHARACTERS.map((c) => <Chip key={c} active={wave.filters.character === c} onClick={() => { wave.setFilters({ character: c }); void wave.shake(); }}>{c}</Chip>)}
+            {CHARACTERS.map((c) => <Chip key={c} active={wave.filters.character === c} onClick={() => applyFilter({ character: c })}>{c}</Chip>)}
           </Group>
           <Group title="Под настроение">
-            {MOODS.map((m) => <Chip key={m} active={wave.filters.mood === m} onClick={() => { wave.setFilters({ mood: wave.filters.mood === m ? "" : m }); void wave.shake(); }}>{m}</Chip>)}
+            {MOODS.map((m) => <Chip key={m} active={wave.filters.mood === m} onClick={() => applyFilter({ mood: wave.filters.mood === m ? "" : m })}>{m}</Chip>)}
           </Group>
           <Group title="Под занятие">
-            {ACTIVITIES.map((a) => <Chip key={a} active={wave.filters.activity === a} onClick={() => { wave.setFilters({ activity: wave.filters.activity === a ? "" : a }); void wave.shake(); }}>{a}</Chip>)}
+            {ACTIVITIES.map((a) => <Chip key={a} active={wave.filters.activity === a} onClick={() => applyFilter({ activity: wave.filters.activity === a ? "" : a })}>{a}</Chip>)}
           </Group>
           <Group title="По языку">
-            {LANGUAGES.map((l) => <Chip key={l} active={wave.filters.language === l} onClick={() => { wave.setFilters({ language: l }); void wave.shake(); }}>{l}</Chip>)}
+            {LANGUAGES.map((l) => <Chip key={l} active={wave.filters.language === l} onClick={() => applyFilter({ language: l })}>{l}</Chip>)}
           </Group>
 
           <p className="mt-3 text-[10.5px] leading-relaxed text-white/30">
-            Настроение / занятие / BPM — эвристики по открытым метаданным Deezer (+ Spotify при OAuth); язык определяется по алфавиту. Поток строится без YouTube API и воспроизводится локально через yt-dlp.
+            {wave.running
+              ? "Фильтры применяются сразу: волна перестраивается под новый вкус."
+              : "Выберите настроение и язык, затем нажмите Play — поток соберётся под ваши плейлисты и статистику."}{" "}
+            Популярность и BPM — открытые метаданные Deezer / Apple iTunes; без квот YouTube API, воспроизведение локально через yt-dlp.
           </p>
         </div>
 
@@ -132,7 +143,7 @@ export function MyWaveView() {
                 <div key={`${t.artist}-${t.title}-${i}`} className="flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 hover:bg-white/[0.05]">
                   <button type="button" onClick={() => wave.replayRecent(t.artist, t.title)} className="min-w-0 flex-1 text-left">
                     <div className="truncate text-[12.5px] font-medium text-white/85">{t.title}</div>
-                    <div className="truncate text-[11px] text-white/45">{t.artist}</div>
+                    <div className="truncate text-[11px] text-white/45"><ArtistLinks artist={t.artist} title={t.title} /></div>
                   </button>
                   <button type="button" aria-label="Лайк" onClick={() => wave.likeRecent(t.artist, t.title)} className="flex h-7 w-7 items-center justify-center rounded-full text-white/55 hover:bg-white/[0.08] hover:text-[#ff6f8d]">❤️</button>
                   <span className="group"><AddToPlaylist track={{ id: `spotify::${t.artist}::${t.title}`, title: t.title, artist: t.artist, album: "", cover: "", duration: 0 }} /></span>

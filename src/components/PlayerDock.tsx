@@ -28,6 +28,7 @@ import { formatTime } from "../lib/format";
 import { rgba } from "../lib/colors";
 import { Cover } from "./Cover";
 import { AddToPlaylist } from "./AddToPlaylist";
+import { ArtistLinks } from "./ArtistLinks";
 import { Equalizer } from "./Equalizer";
 
 export function PlayerDock() {
@@ -96,7 +97,7 @@ export function PlayerDock() {
               </div>
               <div className="mt-1 truncate text-[11.5px] leading-tight text-white/42">
                 {player.track?.artist ? (
-                  <button type="button" onClick={(e)=>{ e.stopPropagation(); window.dispatchEvent(new CustomEvent("aurora:navigate",{detail:{type:"artist",name:player.track?.artist}})); }} className="cursor-pointer truncate hover:text-white hover:underline">{player.track.artist}</button>
+                  <ArtistLinks artist={player.track.artist} title={player.track.title} className="block truncate" />
                 ) : "Выберите трек из библиотеки"}
               </div>
             </div>

@@ -6,7 +6,9 @@ import { usePlayer } from "../state/PlayerContext";
 import { useWave } from "../state/WaveContext";
 import { WaveIcon } from "./WaveIcon";
 import { AddToPlaylist } from "./AddToPlaylist";
+import { ArtistLinks } from "./ArtistLinks";
 import { Cover } from "./Cover";
+import { primaryArtist } from "../lib/artists";
 import type { Track } from "../types";
 
 interface ReleaseItem {
@@ -37,10 +39,16 @@ export function NewReleasesView() {
   useEffect(() => { void load(filter); }, [filter]);
 
   const playTrack = (it: ReleaseItem) => {
-    const track: Track = { id: `release::${it.artist}::${it.title}`, title: it.title, artist: it.artist, album: it.title, cover: it.cover, duration: 0 };
+    const artist = primaryArtist(it.artist, it.title);
     // map release:: -> spotify-style search id so yt-dlp resolves "artist - title"
-    const playable: Track = { ...track, id: `spotify::${it.artist}::${it.title}` };
+    const playable: Track = { id: `spotify::${artist}::${it.title}`, title: it.title, artist: it.artist, album: it.title, cover: it.cover, duration: 0 };
     player.playFrom([playable], 0);
+  };
+
+  const startArtistWave = (it: ReleaseItem) => {
+    const artist = primaryArtist(it.artist, it.title);
+    void wave.startWave({ kind: "artist", artist, title: "", trackId: "" });
+    window.dispatchEvent(new CustomEvent("aurora:navigate", { detail: { type: "wave" } }));
   };
 
   return (
@@ -59,11 +67,11 @@ export function NewReleasesView() {
         <div className="mt-5 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
           {items.map((it, i) => (
             <motion.div key={`${it.source}-${it.id}-${i}`} role="button" tabIndex={0} onClick={() => playTrack(it)} onKeyDown={(e)=>{if(e.key==="Enter")playTrack(it);}}
-              onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); void wave.startWave({ kind: "artist", artist: it.artist, title: "", trackId: "" }); window.dispatchEvent(new CustomEvent("aurora:navigate", { detail: { type: "wave" } })); }} whileHover={{ scale: 1.03 }} whileTap={{ scale: 0.97 }} className="liquid-glass-inner flex flex-col gap-2 rounded-2xl p-3 text-left">
+              onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); startArtistWave(it); }} whileHover={{ scale: 1.03 }} whileTap={{ scale: 0.97 }} className="liquid-glass-inner flex flex-col gap-2 rounded-2xl p-3 text-left">
               <Cover src={it.cover} alt={it.title} className="h-28 w-full" rounded="rounded-xl" />
               <div className="truncate text-[13px] font-semibold text-white">{it.title}</div>
-              <button type="button" onClick={(e) => { e.stopPropagation(); void wave.startWave({ kind: "artist", artist: it.artist, title: "", trackId: "" }); window.dispatchEvent(new CustomEvent("aurora:navigate", { detail: { type: "wave" } })); }} className="flex items-center gap-1 text-[10px] text-white/45 hover:text-[#ff8fa6]"><WaveIcon className="h-3 w-3" />Моя волна</button>
-              <div className="truncate text-[11px] text-white/45"><button type="button" onClick={(e)=>{e.stopPropagation();window.dispatchEvent(new CustomEvent("aurora:navigate",{detail:{type:"artist",name:it.artist}}));}} className="hover:text-white hover:underline">{it.artist}</button>{it.albumType ? ` · ${it.albumType}` : ""}</div>
+              <button type="button" onClick={(e) => { e.stopPropagation(); startArtistWave(it); }} className="flex items-center gap-1 text-[10px] text-white/45 hover:text-[#ff8fa6]"><WaveIcon className="h-3 w-3" />Моя волна</button>
+              <div className="truncate text-[11px] text-white/45"><ArtistLinks artist={it.artist} title={it.title} />{it.albumType ? ` · ${it.albumType}` : ""}</div>
               <AddToPlaylist track={{ id: `spotify::${it.artist}::${it.title}`, title: it.title, artist: it.artist, album: it.title, cover: it.cover, duration: 0 }} />
             </motion.div>
           ))}

@@ -65,6 +65,7 @@ export function WaveProvider({ children }: { children: ReactNode }) {
   const [running, setRunning] = useState(false);
   const runningRef = useRef(false); runningRef.current = running;
   const [adjusting, setAdjusting] = useState(false);
+  const adjustingRef = useRef(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const loadingMoreRef = useRef(false);
   const [seed, setSeed] = useState<WaveSeed | null>(null);
@@ -81,7 +82,7 @@ export function WaveProvider({ children }: { children: ReactNode }) {
   const appendQueue = player.appendQueue;
 
   const ensureMore = useCallback(async () => {
-    if (!runningRef.current || loadingMoreRef.current) return;
+    if (!runningRef.current || loadingMoreRef.current || adjustingRef.current) return;
     loadingMoreRef.current = true; setLoadingMore(true);
     try {
       const existing = new Set(player.queue.map(trackKey));
@@ -125,15 +126,15 @@ export function WaveProvider({ children }: { children: ReactNode }) {
     const s = waveSeed ?? null;
     setSeed(s); seedRef.current = s;
     setRunning(true); runningRef.current = true;
-    setAdjusting(true);
+    setAdjusting(true); adjustingRef.current = true;
     player.setWaveMode(true);
-    player.clearUpNext(); // clear old preloaded queue
+    player.clearUpNext(); // clear old preloaded queue + prefetch buffer immediately
     lastRecordedRef.current = null;
     try {
       const tracks = await api.waveGenerate(filtersRef.current, s, 24, []);
       if (tracks.length > 0) { player.playFrom(tracks, 0); void prefetchWave(tracks, 3, 2); } // hot pool: next 3, max 2 parallel
     } catch { /* silently skip in Моя волна; no `Не найдено на YouTube` / `Не удалось получить аудио` */ }
-    finally { setAdjusting(false); }
+    finally { adjustingRef.current = false; setAdjusting(false); }
   }, [player]);
 
   const stopWave = useCallback(() => { setRunning(false); runningRef.current = false; player.setWaveMode(false); }, [player]);
@@ -144,7 +145,12 @@ export function WaveProvider({ children }: { children: ReactNode }) {
     filtersRef.current = merged; setFiltersState(merged); void api.waveSetFilters(merged).catch(() => undefined); return merged;
   }, []);
 
-  const resetFilters = useCallback(() => { filtersRef.current = DEFAULT_FILTERS; setFiltersState(DEFAULT_FILTERS); void api.waveSetFilters(DEFAULT_FILTERS).catch(() => undefined); void startWave(seedRef.current); }, [startWave]);
+  const resetFilters = useCallback(() => {
+    filtersRef.current = DEFAULT_FILTERS; setFiltersState(DEFAULT_FILTERS);
+    void api.waveSetFilters(DEFAULT_FILTERS).catch(() => undefined);
+    // Before Play the chips are silent; once the wave runs, reset rebuilds it.
+    if (runningRef.current) void startWave(seedRef.current);
+  }, [startWave]);
 
   const likeCurrent = useCallback(() => {
     const t = player.track; if (!t) return;

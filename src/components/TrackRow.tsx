@@ -6,7 +6,9 @@ import { useWave } from "../state/WaveContext";
 import { memo, useEffect, useRef, useState } from "react";
 import { WaveIcon } from "./WaveIcon";
 import { AddToPlaylist } from "./AddToPlaylist";
+import { ArtistLinks } from "./ArtistLinks";
 import { Cover } from "./Cover";
+import { primaryArtist } from "../lib/artists";
 import { Equalizer } from "./Equalizer";
 import { formatTime } from "../lib/format";
 import type { Track } from "../types";
@@ -25,7 +27,8 @@ interface TrackRowProps {
 function AlbumCell({ track }: { track: Track }) {
   const ref = useRef<HTMLSpanElement>(null); const [album, setAlbum] = useState(track.album?.trim() || "");
   useEffect(() => { let active=true; if (album || !track.artist || !track.title || track.title==="Deleted video" || track.title==="Private video") return; const el=ref.current; if(!el) return;
-    const observer=new IntersectionObserver((entries)=>{ if(!entries.some(e=>e.isIntersecting)) return; observer.disconnect(); void apiAlbumForTrack(track.artist,track.title).then((v)=>{if(active&&v)setAlbum(v);}).catch(()=>undefined); },{rootMargin:"200px"}); observer.observe(el); return()=>{active=false;observer.disconnect();}; }, [album,track.artist,track.title]);
+    const artist = primaryArtist(track.artist, track.title);
+    const observer=new IntersectionObserver((entries)=>{ if(!entries.some(e=>e.isIntersecting)) return; observer.disconnect(); void apiAlbumForTrack(artist,track.title).then((v)=>{if(active&&v)setAlbum(v);}).catch(()=>undefined); },{rootMargin:"200px"}); observer.observe(el); return()=>{active=false;observer.disconnect();}; }, [album,track.artist,track.title]);
   return <span ref={ref} className="block truncate text-left" title={album}>{album}</span>;
 }
 async function apiAlbumForTrack(artist:string,title:string):Promise<string>{ const { api }=await import("../lib/api"); return api.albumForTrack(artist,title); }
@@ -45,7 +48,8 @@ function TrackRowBase({
   const [menuOpen, setMenuOpen] = useState(false);
   const startWave = (kind: "track" | "artist") => {
     setMenuOpen(false);
-    void wave.startWave(kind === "track" ? { kind: "track", artist: track.artist, title: track.title, trackId: track.id } : { kind: "artist", artist: track.artist, title: "", trackId: "" });
+    const artist = primaryArtist(track.artist, track.title);
+    void wave.startWave(kind === "track" ? { kind: "track", artist, title: track.title, trackId: track.id } : { kind: "artist", artist, title: "", trackId: "" });
     window.dispatchEvent(new CustomEvent("aurora:navigate", { detail: { type: "wave" } }));
   };
   return (
@@ -117,7 +121,7 @@ function TrackRowBase({
             {track.title}
           </div>
           <div className="mt-0.5 truncate text-[12px] leading-tight text-white/45">
-            <button type="button" onClick={(e)=>{ e.stopPropagation(); window.dispatchEvent(new CustomEvent("aurora:navigate",{detail:{type:"artist",name:track.artist}})); }} className="cursor-pointer hover:text-white hover:underline">{track.artist}</button>
+            <ArtistLinks artist={track.artist} title={track.title} />
           </div>
         </div>
       </div>

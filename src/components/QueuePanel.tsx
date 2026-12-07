@@ -5,6 +5,7 @@ import { usePlayer } from "../state/PlayerContext";
 import { useEffect, useRef } from "react";
 import { formatTime } from "../lib/format";
 import { AddToPlaylist } from "./AddToPlaylist";
+import { ArtistLinks } from "./ArtistLinks";
 import { Cover } from "./Cover";
 import { Equalizer } from "./Equalizer";
 
@@ -67,7 +68,7 @@ export function QueuePanel() {
                   </div>
                   {player.upNextQueue.map((t, i) => (
                     <div key={`upnext-${t.id}-${i}`} className="flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 hover:bg-white/[0.05]">
-                      <span className="truncate text-[12px] text-white/80">{t.title} · {t.artist}</span>
+                      <span className="min-w-0 truncate text-[12px] text-white/80">{t.title} · <ArtistLinks artist={t.artist} title={t.title} /></span>
                       <button type="button" aria-label="Удалить" onClick={() => player.removeUpNext(i)} className="text-white/40 hover:text-white/80">✕</button>
                     </div>
                   ))}
@@ -136,7 +137,7 @@ export function QueuePanel() {
                         {track.title}{track.smartInserted ? <span className="ml-1 text-[#ff8fa6]" title="Рекомендовано Умным перемешиванием">✨</span> : null}
                       </div>
                       <div className="mt-0.5 truncate text-[10.5px] leading-tight text-white/38">
-                        {track.artist}{track.smartInserted ? <span className="ml-1 text-[#ff8fa6]">· рекомендация ✨</span> : ""}
+                        <ArtistLinks artist={track.artist} title={track.title} />{track.smartInserted ? <span className="ml-1 text-[#ff8fa6]">· рекомендация ✨</span> : ""}
                       </div>
                     </div>
                     <AddToPlaylist track={track} />
