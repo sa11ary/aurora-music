@@ -119,6 +119,7 @@ pub fn run() {
             commands::search_tracks,
             commands::resolve_track,
             commands::clear_audio_cache,
+            commands::invalidate_stream,
             commands::media_metadata,
             commands::media_playback,
             commands::media_progress,

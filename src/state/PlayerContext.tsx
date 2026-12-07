@@ -19,6 +19,11 @@ import type { RGB, Track } from "../types";
 
 export type RepeatMode = "off" | "all" | "one";
 
+function isHttpUrl(s: string): boolean { return /^https?:\/\//i.test(s); }
+
+/** Local file -> Tauri asset protocol; direct stream URLs pass through untouched. */
+function toAudioSrc(path: string): string { return isHttpUrl(path) ? path : convertFileSrc(path); }
+
 /** Fisher–Yates shuffle: returns a new array; every permutation equally likely; no repeats. */
 function fisherYates<T>(input: T[]): T[] {
   const result = input.slice();
@@ -102,6 +107,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const [audioEl, setAudioEl] = useState<HTMLAudioElement | null>(null);
   const resolvedRef = useRef(new Map<string, string>());
+  const retryStreamRef = useRef<Set<string>>(new Set());
   const loadToken = useRef(0);
 
   const [track, setTrackState] = useState<Track | null>(null);
@@ -227,11 +233,12 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         let path = resolvedRef.current.get(nextTrack.id);
         if (!path) {
           path = await api.resolve(nextTrack.id);
-          resolvedRef.current.set(nextTrack.id, path);
+          // only cache local file paths for 0ms repeat; streams are re-resolved (TTL) + local fallback
+          if (!isHttpUrl(path)) resolvedRef.current.set(nextTrack.id, path);
         }
         if (token !== loadToken.current) return;
 
-        audio.src = convertFileSrc(path);
+        audio.src = toAudioSrc(path);
         audio.volume = volumeRef.current;
         audio.currentTime = 0;
         await audio.play();
@@ -241,18 +248,23 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         }
         setLoading(false);
         setPlaying(true);
+        retryStreamRef.current.delete(nextTrack.id);
 
-        const currentQueue = queueRef.current;
-        const currentIndex = indexRef.current;
-        if (currentQueue.length > 1) {
-          const upcoming = currentQueue[(currentIndex + 1) % currentQueue.length];
-          if (upcoming && upcoming.id !== nextTrack.id) {
-            api
-              .resolve(upcoming.id)
-              .then((value) => resolvedRef.current.set(upcoming.id, value))
-              .catch(() => undefined);
-          }
-        }
+        // Lookahead prefetch: next 2 tracks (upNext + queue/wave), max 2 parallel, non-blocking.
+        void (async () => {
+          const currentQueue = queueRef.current;
+          const currentIndex = indexRef.current;
+          const picked: Track[] = [];
+          const push = (t: Track | undefined | null) => {
+            if (!t || t.id === nextTrack.id || picked.length >= 2) return;
+            if (picked.some((x) => x.id === t.id)) return;
+            if (resolvedRef.current.has(t.id)) return;
+            picked.push(t);
+          };
+          for (const t of upNextRef.current) { if (picked.length >= 2) break; push(t); }
+          for (let k = 1; k < currentQueue.length && picked.length < 2; k++) push(currentQueue[(currentIndex + k) % currentQueue.length]);
+          await Promise.allSettled(picked.slice(0, 2).map((t) => api.resolve(t.id).then((value) => { if (!isHttpUrl(value)) resolvedRef.current.set(t.id, value); }).catch(() => undefined)));
+        })();
       } catch (error) {
         if (token !== loadToken.current) return;
         setLoading(false);
@@ -480,6 +492,15 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       if (!audio.src) return;
       setLoading(false);
       setPlaying(false);
+      const t = trackRef.current;
+      // cached stream link may have expired -> delete stream_cache entry + refetch fresh once
+      if (t && isHttpUrl(audio.src) && !retryStreamRef.current.has(t.id)) {
+        retryStreamRef.current.add(t.id);
+        void api.invalidateStream(t.id).catch(() => undefined);
+        resolvedRef.current.delete(t.id);
+        void loadAndPlay(t);
+        return;
+      }
       toastRef.current("Не удалось воспроизвести аудиофайл.", "error");
     };
 

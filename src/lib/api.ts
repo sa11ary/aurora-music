@@ -15,6 +15,7 @@ export const api = {
   resolve: (videoId: string) => invoke<string>("resolve_track", { videoId }),
   palette: (url: string) => invoke<RGB[]>("get_palette", { url }),
   clearCache: () => invoke<number>("clear_audio_cache"),
+  invalidateStream: (videoId: string) => invoke<void>("invalidate_stream", { videoId }),
   mediaMetadata: (payload: {
     title: string;
     artist: string;

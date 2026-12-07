@@ -137,6 +137,12 @@ pub fn clear_audio_cache(state: State<'_, AppState>) -> Result<f64, String> {
     ytdlp::clear_cache(&state)
 }
 
+/// On playback error from a cached stream link: delete `stream_cache.json` entry + refetch fresh.
+#[tauri::command]
+pub fn invalidate_stream(state: State<'_, AppState>, video_id: String) {
+    ytdlp::invalidate_stream(&state, &video_id);
+}
+
 #[tauri::command]
 pub fn media_metadata(
     state: State<'_, AppState>,

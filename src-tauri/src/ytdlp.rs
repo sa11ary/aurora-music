@@ -79,7 +79,21 @@ pub fn no_window_std(mut cmd: std::process::Command) -> std::process::Command {
 ///   `.stdin(Stdio::null())`, so neither `yt-dlp.exe` nor a `WinGet` shim opens a console.
 /// - Prefers a local `yt-dlp.exe` in app data `%APPDATA%\com.aurora.music\yt-dlp.exe`
 ///   (then `...\bin\yt-dlp.exe`), only falling back to `yt-dlp` from `PATH`.
-pub fn ytdlp_command() -> Command { no_window_tokio(Command::new(resolve_ytdlp_binary())) }
+/// - Binary path is cached **in memory** (no per-track PATH/WinGet scan).
+pub fn ytdlp_command() -> Command {
+    let prog = ytdlp_binary_cell().lock().ok().and_then(|g| g.clone()).unwrap_or_else(resolve_ytdlp_binary);
+    no_window_tokio(Command::new(prog))
+}
+
+fn ytdlp_binary_cell() -> &'static std::sync::Mutex<Option<OsString>> {
+    static CELL: std::sync::OnceLock<std::sync::Mutex<Option<OsString>>> = std::sync::OnceLock::new();
+    CELL.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// Cache the resolved `yt-dlp` binary path in memory (called at startup / after download).
+pub fn set_ytdlp_binary(path: &Path) {
+    if let Ok(mut g) = ytdlp_binary_cell().lock() { *g = Some(path.as_os_str().to_os_string()); }
+}
 const AUDIO_EXTS: [&str; 7] = ["m4a", "webm", "opus", "mp3", "ogg", "aac", "mp4"];
 
 fn which(name: &str) -> Option<PathBuf> {
@@ -90,6 +104,12 @@ fn which(name: &str) -> Option<PathBuf> {
 }
 
 pub fn find_binary(app: &AppHandle) -> Option<PathBuf> {
+    let found = find_binary_inner(app);
+    if let Some(p) = &found { set_ytdlp_binary(p); }
+    found
+}
+
+fn find_binary_inner(app: &AppHandle) -> Option<PathBuf> {
     if let Ok(explicit) = std::env::var("AURORA_YTDLP") {
         let path = PathBuf::from(explicit);
         if path.is_file() {
@@ -212,87 +232,194 @@ fn friendly_error(stderr: &str) -> String {
     format!("Не удалось получить аудио: {detail}")
 }
 
+// ---- Fast resolution + stream cache + local LRU audio cache -------------
+
+/// Fast YouTube extraction: force IPv4, no playlist, no warnings, no cert checks,
+/// short socket timeout, mobile clients, best m4a/opus audio.
+pub const FAST_FORMAT: &str = "bestaudio[ext=m4a]/bestaudio[acodec=opus]/bestaudio";
+pub const FAST_EXTRACTOR_ARGS: &str = "youtube:player_client=android,ios";
+pub const STREAM_TTL_SECS: i64 = 12_600; // 3.5 hours
+pub const MAX_CACHE_BYTES: u64 = 1_536 * 1024 * 1024; // 1.5 GB
+pub const TARGET_CACHE_BYTES: u64 = 1_200 * 1024 * 1024; // shrink to 1.2 GB
+
+/// Apply the fast `yt-dlp` flags used for `-g` stream resolution + background download.
+pub fn apply_fast_flags(cmd: &mut Command) {
+    cmd.arg("--force-ipv4")
+        .arg("--no-playlist")
+        .arg("--no-warnings")
+        .arg("--no-check-certificates")
+        .arg("--socket-timeout").arg("5")
+        .arg("--extractor-args").arg(FAST_EXTRACTOR_ARGS)
+        .arg("-f").arg(FAST_FORMAT);
+}
+
+fn watch_url(video_id: &str) -> String { format!("https://www.youtube.com/watch?v={video_id}") }
+
+fn app_data_of(state: &AppState) -> PathBuf { state.audio_dir.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| state.audio_dir.clone()) }
+
+/// `%APPDATA%\com.aurora.music\audio_cache`
+pub fn audio_cache_dir(state: &AppState) -> PathBuf { app_data_of(state).join("audio_cache") }
+fn stream_cache_path(state: &AppState) -> PathBuf { app_data_of(state).join("stream_cache.json") }
+fn search_cache_path(state: &AppState) -> PathBuf { app_data_of(state).join("search_cache.json") }
+
+#[derive(serde::Serialize, serde::Deserialize, Default, Clone)]
+pub struct StreamEntry { pub stream_url: String, pub expires_at: i64 }
+
+fn now_unix() -> i64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0) }
+
+fn read_stream_cache(state: &AppState) -> std::collections::HashMap<String, StreamEntry> {
+    std::fs::read_to_string(stream_cache_path(state)).ok().and_then(|r| serde_json::from_str(&r).ok()).unwrap_or_default()
+}
+fn write_stream_cache(state: &AppState, cache: &std::collections::HashMap<String, StreamEntry>) {
+    let path = stream_cache_path(state);
+    if let Some(parent) = path.parent() { let _ = std::fs::create_dir_all(parent); }
+    if let Ok(json) = serde_json::to_string(cache) { let _ = std::fs::write(path, json); }
+}
+fn stream_cache_get(state: &AppState, video_id: &str) -> Option<String> {
+    let cache = read_stream_cache(state); let e = cache.get(video_id)?;
+    if e.expires_at > now_unix() && !e.stream_url.is_empty() { Some(e.stream_url.clone()) } else { None }
+}
+fn stream_cache_put(state: &AppState, video_id: &str, stream_url: &str) {
+    let mut cache = read_stream_cache(state);
+    cache.insert(video_id.to_string(), StreamEntry { stream_url: stream_url.to_string(), expires_at: now_unix() + STREAM_TTL_SECS });
+    write_stream_cache(state, &cache);
+}
+/// On playback error from a cached link: delete entry + next `resolve` fetches fresh.
+pub fn invalidate_stream(state: &AppState, video_id: &str) {
+    let mut cache = read_stream_cache(state); cache.remove(video_id); write_stream_cache(state, &cache);
+}
+
+// ---- Search cache (normalized "artist - title" -> youtube_video_id) -----
+
+pub fn normalize_query(q: &str) -> String { q.trim().to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ") }
+
+fn read_search_cache(state: &AppState) -> std::collections::HashMap<String, String> {
+    std::fs::read_to_string(search_cache_path(state)).ok().and_then(|r| serde_json::from_str(&r).ok()).unwrap_or_default()
+}
+fn write_search_cache(state: &AppState, cache: &std::collections::HashMap<String, String>) {
+    let path = search_cache_path(state);
+    if let Some(parent) = path.parent() { let _ = std::fs::create_dir_all(parent); }
+    if let Ok(json) = serde_json::to_string(cache) { let _ = std::fs::write(path, json); }
+}
+
+// ---- Local LRU audio cache ---------------------------------------------
+
+fn find_cached_audio(state: &AppState, video_id: &str) -> Option<String> {
+    find_cached(&audio_cache_dir(state), video_id)
+        .or_else(|| find_cached(&state.audio_dir, video_id))
+        .map(|p| { let _ = std::fs::File::open(&p); p.to_string_lossy().to_string() })
+}
+
+fn touch(path: &str) { let _ = std::fs::OpenOptions::new().read(true).open(path); }
+
+/// Total size in bytes of `dir`.
+fn dir_size(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    if let Ok(entries) = std::fs::read_dir(dir) { for e in entries.flatten() { if let Ok(m) = e.metadata() { if m.is_file() { total += m.len(); } } } }
+    total
+}
+
+/// LRU eviction: while `dir` > `max`, delete oldest by atime/mtime until < `target`.
+pub fn enforce_lru(dir: &Path, max: u64, target: u64) {
+    if dir_size(dir) <= max { return; }
+    let mut files: Vec<(PathBuf, std::time::SystemTime, u64)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.flatten() {
+            if let Ok(m) = e.metadata() {
+                if m.is_file() { let t = m.accessed().or_else(|_| m.modified()).unwrap_or(std::time::SystemTime::UNIX_EPOCH); files.push((e.path(), t, m.len())); }
+            }
+        }
+    }
+    files.sort_by(|a, b| a.1.cmp(&b.1)); // oldest first
+    let mut total = dir_size(dir);
+    for (path, _, len) in files { if total <= target { break; } if std::fs::remove_file(&path).is_ok() { total = total.saturating_sub(len); } }
+}
+
+/// Background download of the track to `audio_cache\<id>.m4a`, then LRU. Non-blocking.
+fn spawn_local_download(state: &AppState, video_id: &str) {
+    let cache_dir = audio_cache_dir(state);
+    let video_id = video_id.to_string();
+    let cookies = state.cookies_path();
+    let output_template = cache_dir.join(format!("{video_id}.%(ext)s"));
+    let url = watch_url(&video_id);
+    tokio::spawn(async move {
+        let _ = tokio::fs::create_dir_all(&cache_dir).await;
+        let mut cmd = ytdlp_command();
+        apply_fast_flags(&mut cmd);
+        cmd.arg("--no-progress").arg("--no-mtime").arg("-o").arg(&output_template);
+        if let Some(c) = cookies { cmd.arg("--cookies").arg(c); }
+        cmd.arg(&url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
+        #[cfg(target_os = "windows")]
+        { cmd.creation_flags(CREATE_NO_WINDOW); }
+        let _ = tokio::time::timeout(Duration::from_secs(300), cmd.output()).await;
+        enforce_lru(&cache_dir, MAX_CACHE_BYTES, TARGET_CACHE_BYTES);
+    });
+}
+
+/// `yt-dlp ... -g <url>` fast -> direct stream URL. `url` may be a watch URL or `ytsearch1:`.
+async fn run_get_url(state: &AppState, url: &str) -> Result<String, String> {
+    let mut cmd = ytdlp_command();
+    apply_fast_flags(&mut cmd);
+    cmd.arg("-g");
+    if let Some(cookies) = state.cookies_path() { cmd.arg("--cookies").arg(cookies); }
+    cmd.arg(url).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    #[cfg(target_os = "windows")]
+    { cmd.creation_flags(CREATE_NO_WINDOW); }
+    let output = tokio::time::timeout(Duration::from_secs(15), cmd.output())
+        .await.map_err(|_| "Таймаут получения потока.".to_string())?
+        .map_err(|e| format!("Не удалось запустить yt-dlp: {e}"))?;
+    if !output.status.success() { let stderr = String::from_utf8_lossy(&output.stderr); eprintln!("[yt-dlp] {stderr}"); return Err(friendly_error(&stderr)); }
+    let url = String::from_utf8_lossy(&output.stdout).lines().map(|l| l.trim()).find(|l| !l.is_empty()).unwrap_or("").to_string();
+    if url.is_empty() { return Err("Не удалось получить прямую ссылку на аудио.".into()); }
+    Ok(url)
+}
+
 pub async fn resolve(state: &AppState, video_id: &str) -> Result<String, String> {
     validate_id(video_id)?;
 
-    if let Some(path) = find_cached(&state.audio_dir, video_id) {
-        return Ok(path.to_string_lossy().to_string());
-    }
+    // 0 ms: local cached audio file.
+    if let Some(path) = find_cached_audio(state, video_id) { touch(&path); return Ok(path); }
 
-    let _guard = state.download_lock.lock().await;
+    // fast: cached direct stream URL (<1.5 GB cache file).
+    if let Some(url) = stream_cache_get(state, video_id) { spawn_local_download(state, video_id); return Ok(url); }
 
-    if let Some(path) = find_cached(&state.audio_dir, video_id) {
-        return Ok(path.to_string_lossy().to_string());
-    }
-
+    // ensure binary (cached in memory), then `yt-dlp ... -g` fast.
     let _binary = ensure_binary(state, None).await.ok_or("YTDLP_MISSING: yt-dlp not found and auto-download failed")?;
-
-    let output_template = state.audio_dir.join(format!("{video_id}.%(ext)s"));
-    let watch_url = format!("https://www.youtube.com/watch?v={video_id}");
-
-    let mut cmd = ytdlp_command();
-    cmd.arg("--no-playlist")
-        .arg("--no-progress")
-        .arg("--no-warnings")
-        .arg("--no-mtime")
-        .arg("--retries")
-        .arg("3")
-        .arg("-f")
-        .arg("bestaudio[ext=m4a]/bestaudio")
-        .arg("-o")
-        .arg(&output_template);
-
-    if let Some(cookies) = state.cookies_path() {
-        cmd.arg("--cookies").arg(cookies);
-    }
-
-    cmd.arg(&watch_url);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-
-    let output = tokio::time::timeout(Duration::from_secs(150), cmd.output())
-        .await
-        .map_err(|_| "Загрузка аудио заняла слишком много времени.".to_string())?
-        .map_err(|e| format!("Не удалось запустить yt-dlp: {e}"))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        eprintln!("[yt-dlp] {stderr}");
-        return Err(friendly_error(&stderr));
-    }
-
-    if let Some(path) = find_cached(&state.audio_dir, video_id) {
-        Ok(path.to_string_lossy().to_string())
-    } else {
-        Err("yt-dlp завершился, но аудиофайл не найден в кэше.".into())
-    }
+    let url = run_get_url(state, &watch_url(video_id)).await?;
+    stream_cache_put(state, video_id, &url);
+    spawn_local_download(state, video_id); // background: save local for 0 ms replay + LRU 1.5GB->1.2GB
+    Ok(url)
 }
 
 pub fn clear_cache(state: &AppState) -> Result<f64, String> {
     let freed = state.cache_size_mb();
+    let cache_dir = audio_cache_dir(state);
     if state.audio_dir.exists() {
         std::fs::remove_dir_all(&state.audio_dir)
             .map_err(|e| format!("Не удалось очистить кэш: {e}"))?;
     }
+    if cache_dir.exists() {
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
     std::fs::create_dir_all(&state.audio_dir)
         .map_err(|e| format!("Не удалось восстановить папку кэша: {e}"))?;
+    let _ = std::fs::create_dir_all(&cache_dir);
     Ok(freed)
 }
 
 const YTDLP_DOWNLOAD_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
 
 pub async fn ensure_binary(state: &crate::state::AppState, app: Option<&tauri::AppHandle>) -> Option<PathBuf> {
-    if let Some(p) = state.yt_dlp.lock().unwrap().clone() { if p.is_file() { return Some(p); } }
+    if let Some(p) = state.yt_dlp.lock().unwrap().clone() { if p.is_file() { set_ytdlp_binary(&p); return Some(p); } }
 
-    // search common locations again
+    // search common locations again (app-data root `yt-dlp.exe`, then `bin\yt-dlp.exe`)
     let appdata = state.audio_dir.parent().map(|p| p.to_path_buf());
+    if let Some(dir) = &appdata {
+        let root = dir.join("yt-dlp.exe");
+        if root.is_file() { *state.yt_dlp.lock().unwrap() = Some(root.clone()); set_ytdlp_binary(&root); return Some(root.clone()); }
+    }
     let appdata_bin = appdata.clone().map(|p| p.join("bin").join("yt-dlp.exe"));
-    if let Some(c) = &appdata_bin { if c.is_file() { *state.yt_dlp.lock().unwrap() = Some(c.clone()); return Some(c.clone()); } }
+    if let Some(c) = &appdata_bin { if c.is_file() { *state.yt_dlp.lock().unwrap() = Some(c.clone()); set_ytdlp_binary(c); return Some(c.clone()); } }
 
     // auto-download latest yt-dlp.exe
     let target = appdata_bin?;
@@ -303,7 +430,7 @@ pub async fn ensure_binary(state: &crate::state::AppState, app: Option<&tauri::A
     let tmp = target.with_extension("exe.download");
     std::fs::write(&tmp, &bytes).ok()?;
     std::fs::rename(&tmp, &target).ok()?;
-    *state.yt_dlp.lock().unwrap() = Some(target.clone());
+    *state.yt_dlp.lock().unwrap() = Some(target.clone()); set_ytdlp_binary(&target);
     emit_status(app, "yt-dlp ready");
     Some(target)
 }
@@ -313,19 +440,33 @@ fn emit_status(app: Option<&tauri::AppHandle>, msg: &str) { if let Some(a)=app {
 /// Find a YouTube videoId WITHOUT YouTube Data API (0 quota): local `yt-dlp ytsearch1`.
 /// Caches `spotify_track_id -> youtube_video_id` in %APPDATA%\com.aurora.music\spotify_to_youtube.json.
 pub async fn find_youtube_video_id(state: &crate::state::AppState, cache_key: &str, query: &str) -> Result<String, String> {
-    let cache_path = state.audio_dir.parent().map(|p| p.join("spotify_to_youtube.json")).unwrap_or_else(|| state.audio_dir.join("spotify_to_youtube.json"));
-    let mut cache: std::collections::HashMap<String, String> = std::fs::read_to_string(&cache_path).ok().and_then(|r| serde_json::from_str(&r).ok()).unwrap_or_default();
-    if let Some(hit) = cache.get(cache_key) { if !hit.is_empty() { return Ok(hit.clone()); } }
+    // legacy spotify_to_youtube.json
+    let legacy_path = state.audio_dir.parent().map(|p| p.join("spotify_to_youtube.json")).unwrap_or_else(|| state.audio_dir.join("spotify_to_youtube.json"));
+    let mut legacy: std::collections::HashMap<String, String> = std::fs::read_to_string(&legacy_path).ok().and_then(|r| serde_json::from_str(&r).ok()).unwrap_or_default();
+    if let Some(hit) = legacy.get(cache_key) { if !hit.is_empty() { return Ok(hit.clone()); } }
+
+    // search_cache.json: normalized "artist - title" -> youtube_video_id
+    let nkey = normalize_query(query);
+    let mut search = read_search_cache(state);
+    if let Some(hit) = search.get(&nkey) { if !hit.is_empty() { return Ok(hit.clone()); } }
+    if let Some(hit) = search.get(&normalize_query(cache_key)) { if !hit.is_empty() { return Ok(hit.clone()); } }
 
     let _binary = ensure_binary(state, None).await.ok_or("YTDLP_MISSING")?;
-    let search = format!("ytsearch1:{query}");
-    let output = ytdlp_command()
-        .arg(&search).arg("--get-id").arg("--no-playlist").arg("--skip-download").arg("--no-warnings")
+    let search_arg = format!("ytsearch1:{query}");
+    let mut cmd = ytdlp_command();
+    apply_fast_flags(&mut cmd);
+    let output = cmd
+        .arg(&search_arg).arg("--get-id").arg("--skip-download")
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
         .output().await.map_err(|e| e.to_string())?;
     let id = String::from_utf8_lossy(&output.stdout).trim().lines().next().unwrap_or("").trim().to_string();
     if id.is_empty() { return Err(format!("Не найдено на YouTube: {query}")); }
 
-    cache.insert(cache_key.to_string(), id.clone());
-    if let Ok(json) = serde_json::to_string(&cache) { let _ = std::fs::write(&cache_path, json); }
+    // write search_cache.json (normalized query -> id) + legacy spotify_to_youtube.json
+    search.insert(nkey, id.clone());
+    search.insert(normalize_query(cache_key), id.clone());
+    write_search_cache(state, &search);
+    legacy.insert(cache_key.to_string(), id.clone());
+    if let Ok(json) = serde_json::to_string(&legacy) { let _ = std::fs::write(&legacy_path, json); }
     Ok(id)
 }

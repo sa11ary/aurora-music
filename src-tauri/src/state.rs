@@ -70,6 +70,7 @@ pub struct AppState {
     pub audio_dir: PathBuf,
     pub palette_cache: Mutex<HashMap<String, Vec<[u8; 3]>>>,
     pub media_tx: Mutex<Option<Sender<MediaCmd>>>,
+    #[allow(dead_code)]
     pub download_lock: tokio::sync::Mutex<()>,
     pub yt_dlp: Mutex<Option<PathBuf>>,
     pub version: String,
@@ -241,10 +242,14 @@ impl AppState {
 
     pub fn cache_size_mb(&self) -> f64 {
         let mut total: u64 = 0;
-        if let Ok(entries) = fs::read_dir(&self.audio_dir) {
-            for entry in entries.flatten() {
-                if let Ok(meta) = entry.metadata() {
-                    total += meta.len();
+        // local LRU audio cache `%APPDATA%\com.aurora.music\audio_cache` (+ legacy `audio`)
+        let cache_dir = self.audio_dir.parent().map(|p| p.join("audio_cache")).unwrap_or_else(|| self.audio_dir.clone());
+        for dir in [cache_dir, self.audio_dir.clone()] {
+            if let Ok(entries) = fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    if let Ok(meta) = entry.metadata() {
+                        if meta.is_file() { total += meta.len(); }
+                    }
                 }
             }
         }

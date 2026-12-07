@@ -530,7 +530,7 @@ export function SetupModal() {
                       Локальный кэш аудио
                     </div>
                     <div className="text-[10.5px] text-white/35">
-                      {status?.cacheMb ? `${status.cacheMb.toFixed(1)} МБ на диске` : "Пока пусто"}
+                      Кэш аудио: {(status?.cacheMb ?? 0).toFixed(1)} МБ / 1.5 ГБ
                     </div>
                   </div>
                   <motion.button
@@ -546,7 +546,7 @@ export function SetupModal() {
                     ) : (
                       <Trash2 className="h-3 w-3" />
                     )}
-                    Очистить
+                    Очистить кэш
                   </motion.button>
                 </div>
               </section>
