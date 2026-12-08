@@ -21,6 +21,7 @@ import {
   fetchSmartRecommendations,
   loadSmartTaste,
   pickSmartSeeds,
+  scheduleSmartTail,
   smartTrackKey,
   fisherYatesShuffle,
 } from "../lib/smartShuffle";
@@ -1006,8 +1007,14 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       const source = nowQueue.slice(pinned).filter((t) => !t.isSmartShuffle);
       if (source.length === 0) return;
       const batch = recs.slice(0, Math.max(1, Math.floor(SMART_WINDOW / 4)));
-      // New smart tracks land strictly beyond `current + 8`, never in the near window.
-      const tail = buildSmartQueue(source, source[0], batch, head[head.length - 1] ?? null);
+      // Count the playlist run at `pinned`, then rebuild ONLY the far tail in
+      // strictly alternating 3 random playlist -> 1 random smart order.
+      let playlistSinceLastSmart = 0;
+      for (let i = pinned - 1; i >= 0; i--) {
+        if (nowQueue[i]?.isSmartShuffle) break;
+        playlistSinceLastSmart += 1;
+      }
+      const tail = scheduleSmartTail(source, batch, playlistSinceLastSmart, head[head.length - 1] ?? null);
       if (tail.length > 0) setQueue([...head, ...tail]);
     } finally {
       smartTopUpBusyRef.current = false;

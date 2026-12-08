@@ -258,6 +258,54 @@ export async function fetchSmartRecommendations(opts: {
  * - `recs` — рекомендации; лишние (если плейлист короткий) отбрасываются,
  *   чтобы никогда не было двух умных треков подряд.
  */
+/** Rebuild an unplayed tail while honoring the pattern already scheduled in `head`. */
+export function scheduleSmartTail(
+  orderedSource: Track[],
+  recs: Track[],
+  playlistSinceLastSmart = 0,
+  before: Track | null = null,
+): Track[] {
+  const ordered = orderedSource.filter((track) => !track.isSmartShuffle);
+  const smart = fisherYatesShuffle(
+    recs
+      .filter((track) => track?.id && track.artist && track.title && !isSmartJunk(track))
+      .map((track) => track.isSmartShuffle ? track : { ...track, isSmartShuffle: true }),
+  );
+  // `fetchSmartRecommendations` already shuffles; this keeps every caller random.
+  const out: Track[] = [];
+  let prev = before ? smartArtistKeys(before) : [];
+  let cursor = 0;
+  let playlistCount = Math.max(0, Math.min(3, playlistSinceLastSmart));
+
+  while (cursor < ordered.length) {
+    // Reorder only remaining playlist tracks to avoid consecutive artists.
+    if (prev.length > 0) {
+      const alt = ordered.findIndex((track, i) => i >= cursor && !sharesArtist(track, prev));
+      if (alt > cursor) {
+        const [picked] = ordered.splice(alt, 1);
+        ordered.splice(cursor, 0, picked);
+      }
+    }
+    out.push(ordered[cursor]);
+    cursor += 1;
+    prev = smartArtistKeys(out[out.length - 1]);
+    playlistCount += 1;
+
+    if (playlistCount >= 3 && smart.length > 0) {
+      const next = cursor < ordered.length ? smartArtistKeys(ordered[cursor]) : [];
+      let pick = smart.findIndex((track) => !sharesArtist(track, prev) && !sharesArtist(track, next));
+      if (pick >= 0) {
+        out.push(smart.splice(pick, 1)[0]);
+        prev = smartArtistKeys(out[out.length - 1]);
+        playlistCount = 0;
+      }
+      // If no safe recommendation exists, try again after another playlist track;
+      // never insert a conflicting artist and never drop a playlist track.
+    }
+  }
+  return out;
+}
+
 export function buildSmartQueue(
   orderedSource: Track[],
   current: Track | null,
