@@ -9,6 +9,7 @@ import { AddToPlaylist } from "./AddToPlaylist";
 import { ArtistLinks } from "./ArtistLinks";
 import { Cover } from "./Cover";
 import { primaryArtist } from "../lib/artists";
+import { useTrackMeta } from "../lib/trackMeta";
 import { Equalizer } from "./Equalizer";
 import { formatTime } from "../lib/format";
 import type { Track } from "../types";
@@ -46,6 +47,7 @@ function TrackRowBase({
   const player = usePlayer();
   const wave = useWave();
   const [menuOpen, setMenuOpen] = useState(false);
+  const meta = useTrackMeta(track.artist, track.title);
   const startWave = (kind: "track" | "artist") => {
     setMenuOpen(false);
     const artist = primaryArtist(track.artist, track.title);
@@ -121,7 +123,7 @@ function TrackRowBase({
             {track.title}
           </div>
           <div className="mt-0.5 truncate text-[12px] leading-tight text-white/45">
-            <ArtistLinks artist={track.artist} title={track.title} />
+            <ArtistLinks artist={track.artist} title={track.title} artists={meta?.artists} />
           </div>
         </div>
       </div>

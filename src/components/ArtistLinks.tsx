@@ -1,9 +1,11 @@
 import { useMemo } from "react";
-import { parseTrackArtists } from "../lib/artists";
+import { mergeArtistNames, parseTrackArtists } from "../lib/artists";
 
 interface ArtistLinksProps {
   artist: string | null | undefined;
   title?: string | null;
+  /** Полный список из `track_metadata` (Deezer / iTunes RU), если уже загружен. */
+  artists?: string[] | null;
   className?: string;
   linkClassName?: string;
   /** Called after navigation (e.g. close Spotlight). */
@@ -17,8 +19,11 @@ interface NavDetail { type: "artist"; name: string }
  * Rendered as spans (role="link") so links can safely live inside other buttons —
  * no invalid nested <button> markup.
  */
-export function ArtistLinks({ artist, title, className, linkClassName, onNavigate }: ArtistLinksProps) {
-  const names = useMemo(() => parseTrackArtists(artist, title), [artist, title]);
+export function ArtistLinks({ artist, title, artists, className, linkClassName, onNavigate }: ArtistLinksProps) {
+  const names = useMemo(
+    () => mergeArtistNames(artists ?? [], parseTrackArtists(artist, title)),
+    [artist, title, artists],
+  );
   if (names.length === 0) return <span className={className}>{artist ?? ""}</span>;
 
   const open = (name: string) => {

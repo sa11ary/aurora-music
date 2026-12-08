@@ -1,5 +1,5 @@
 import { AnimatePresence, motion } from "framer-motion";
-import { ListMusic, Play, X } from "lucide-react";
+import { ListMusic, Play, Sparkles, X } from "lucide-react";
 import clsx from "clsx";
 import { usePlayer } from "../state/PlayerContext";
 import { useEffect, useRef } from "react";
@@ -8,12 +8,20 @@ import { AddToPlaylist } from "./AddToPlaylist";
 import { ArtistLinks } from "./ArtistLinks";
 import { Cover } from "./Cover";
 import { Equalizer } from "./Equalizer";
+import { useTrackMeta } from "../lib/trackMeta";
+import type { Track } from "../types";
+
+function QueueArtists({ track }: { track: Track }) {
+  const meta = useTrackMeta(track.artist, track.title);
+  return <ArtistLinks artist={track.artist} title={track.title} artists={meta?.artists} />;
+}
 
 export function QueuePanel() {
   const player = usePlayer();
   const activeRef = useRef<HTMLDivElement | null>(null);
   const queue = Array.isArray(player.queue) ? player.queue : [];
   const upNextQueue = Array.isArray(player.upNextQueue) ? player.upNextQueue : [];
+  const smart = player.shuffleMode === "smart";
 
   useEffect(() => {
     if (!player.isQueueOpen) return;
@@ -47,6 +55,12 @@ export function QueuePanel() {
                 <ListMusic className="h-4 w-4 text-white/45" />
                 <span className="text-[13px] font-semibold text-white/85">Очередь</span>
                 <span className="text-[11px] text-white/30">{queue.length}</span>
+                {smart && (
+                  <span className="flex items-center gap-1 rounded-full border border-[#ff8fa6]/30 bg-[#ff8fa6]/10 px-2 py-0.5 text-[10px] font-semibold text-[#ffb3c6]">
+                    <Sparkles className="h-3 w-3" />
+                    Умное перемешивание
+                  </span>
+                )}
               </div>
               <motion.button
                 type="button"
@@ -70,7 +84,7 @@ export function QueuePanel() {
                   </div>
                   {upNextQueue.map((t, i) => (
                     <div key={`upnext-${t.id}-${i}`} className="flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 hover:bg-white/[0.05]">
-                      <span className="min-w-0 truncate text-[12px] text-white/80">{t.title} · <ArtistLinks artist={t.artist} title={t.title} /></span>
+                      <span className="min-w-0 truncate text-[12px] text-white/80">{t.title} · <QueueArtists track={t} /></span>
                       <button type="button" aria-label="Удалить" onClick={() => player.removeUpNext(i)} className="text-white/40 hover:text-white/80">✕</button>
                     </div>
                   ))}
@@ -103,8 +117,10 @@ export function QueuePanel() {
                     whileTap={{ scale: 0.99 }}
                     onClick={() => player.jumpTo(index)}
                     className={clsx(
-                      "group flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors",
+                      "group relative flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors",
                       active && "bg-white/[0.075]",
+                      track.smartInserted &&
+                        "bg-[#ff8fa6]/[0.055] before:absolute before:bottom-1.5 before:left-0 before:top-1.5 before:w-[2px] before:rounded-full before:bg-[#ff8fa6]/60",
                     )}
                   >
                     <div className="relative">
@@ -139,7 +155,7 @@ export function QueuePanel() {
                         {track.title}{track.smartInserted ? <span className="ml-1 text-[#ff8fa6]" title="Рекомендовано Умным перемешиванием">✨</span> : null}
                       </div>
                       <div className="mt-0.5 truncate text-[10.5px] leading-tight text-white/38">
-                        <ArtistLinks artist={track.artist} title={track.title} />{track.smartInserted ? <span className="ml-1 text-[#ff8fa6]">· рекомендация ✨</span> : ""}
+                        <QueueArtists track={track} />{track.smartInserted ? <span className="ml-1 text-[#ff8fa6]">· рекомендация ✨</span> : ""}
                       </div>
                     </div>
                     <AddToPlaylist track={track} />
@@ -155,11 +171,13 @@ export function QueuePanel() {
               <div className="border-t border-white/[0.06] px-5 py-3 text-[10.5px] text-white/30">
                 {player.repeat === "one"
                   ? "Повтор текущего трека"
-                  : player.shuffle
-                    ? "Перемешивание включено"
-                    : player.repeat === "all"
-                      ? "Повтор всей очереди"
-                      : "Конец очереди после последнего трека"}
+                  : smart
+                    ? "Умное перемешивание: рекомендации вплетены в очередь ✨"
+                    : player.shuffle
+                      ? "Перемешивание включено"
+                      : player.repeat === "all"
+                        ? "Повтор всей очереди"
+                        : "Конец очереди после последнего трека"}
               </div>
             )}
           </motion.aside>

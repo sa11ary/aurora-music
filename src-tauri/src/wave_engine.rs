@@ -9,6 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::time::Duration;
 
 use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,8 @@ use crate::state::AppState;
 
 pub const DEEZER_API: &str = "https://api.deezer.com";
 pub const ITUNES_API: &str = "https://itunes.apple.com";
+/// Hard per-request timeout: «Моя волна» must never spin forever on a slow API.
+const WAVE_NET_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_WAVE_HISTORY: usize = 200;
 /// Deezer `rank` ниже этого порога — «фоновый мусор», не берём.
 const MIN_POPULARITY_RANK: i64 = 40_000;
@@ -697,11 +700,17 @@ fn encode(value: &str) -> String {
 }
 
 async fn deezer_get(client: &reqwest::Client, url: &str) -> Option<Value> {
-    let res = client.get(url).send().await.ok()?;
+    let res = tokio::time::timeout(WAVE_NET_TIMEOUT, client.get(url).send())
+        .await
+        .ok()?
+        .ok()?;
     if !res.status().is_success() {
         return None;
     }
-    res.json::<Value>().await.ok()
+    tokio::time::timeout(WAVE_NET_TIMEOUT, res.json::<Value>())
+        .await
+        .ok()?
+        .ok()
 }
 
 async fn deezer_artist_id(client: &reqwest::Client, name: &str) -> Option<i64> {
@@ -1010,30 +1019,6 @@ async fn deezer_track_bpm(client: &reqwest::Client, id: i64) -> f32 {
     }
 }
 
-/// Real BPM for the most popular candidates lacking it (`GET /track/{id}`), max 24.
-async fn enrich_bpm(client: &reqwest::Client, pool: &mut [Candidate]) {
-    let targets: Vec<(usize, i64)> = pool
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| c.bpm <= 0.0 && c.id.is_some() && c.source == "deezer")
-        .map(|(i, c)| (i, c.id.unwrap_or(0)))
-        .take(24)
-        .collect();
-    if targets.is_empty() {
-        return;
-    }
-    let futures = targets.into_iter().map(|(index, id)| {
-        let client = client.clone();
-        async move { (index, deezer_track_bpm(&client, id).await) }
-    });
-    let results: Vec<(usize, f32)> = stream::iter(futures).buffer_unordered(6).collect().await;
-    for (index, bpm) in results {
-        if bpm > 0.0 {
-            pool[index].bpm = bpm;
-        }
-    }
-}
-
 // ---- Apple iTunes Search (free, no key) ---------------------------------
 
 fn parse_itunes_results(json: &Value) -> Vec<Candidate> {
@@ -1096,12 +1081,14 @@ async fn itunes_search(
     let url = format!(
         "{ITUNES_API}/search?term={q}&country={country}&media=music&entity=song&limit={limit}"
     );
-    match client.get(url).send().await {
-        Ok(res) if res.status().is_success() => res
-            .json::<Value>()
-            .await
-            .map(|j| parse_itunes_results(&j))
-            .unwrap_or_default(),
+    let Ok(Ok(res)) = tokio::time::timeout(WAVE_NET_TIMEOUT, client.get(url).send()).await else {
+        return Vec::new();
+    };
+    if !res.status().is_success() {
+        return Vec::new();
+    }
+    match tokio::time::timeout(WAVE_NET_TIMEOUT, res.json::<Value>()).await {
+        Ok(Ok(json)) => parse_itunes_results(&json),
         _ => Vec::new(),
     }
 }
@@ -1472,15 +1459,17 @@ async fn itunes_music_artist_verified(client: &reqwest::Client, name: &str, coun
     let target = name.trim(); if target.is_empty() { return false; }
     let q = encode(target);
     let url = format!("{ITUNES_API}/search?term={q}&country={country}&media=music&entity=musicArtist&limit=3");
-    match client.get(url).send().await {
-        Ok(res) if res.status().is_success() => res.json::<Value>().await.map(|j| {
-            j["results"].as_array().map(|arr| arr.iter().any(|a| {
-                let candidate = a["artistName"].as_str().unwrap_or("").trim();
-                artist_name_matches(candidate, target)
-            })).unwrap_or(false)
-        }).unwrap_or(false),
-        _ => false,
-    }
+    let Ok(Ok(res)) = tokio::time::timeout(WAVE_NET_TIMEOUT, client.get(url).send()).await else {
+        return false;
+    };
+    if !res.status().is_success() { return false; }
+    let Ok(Ok(json)) = tokio::time::timeout(WAVE_NET_TIMEOUT, res.json::<Value>()).await else {
+        return false;
+    };
+    json["results"].as_array().map(|arr| arr.iter().any(|a| {
+        let candidate = a["artistName"].as_str().unwrap_or("").trim();
+        artist_name_matches(candidate, target)
+    })).unwrap_or(false)
 }
 
 async fn deezer_music_artist_verified(client: &reqwest::Client, name: &str) -> bool {
@@ -1874,6 +1863,46 @@ fn select_tracks(mut ranked: Vec<Candidate>, character: &str, want: usize) -> Ve
 
 // ---- Public generation --------------------------------------------------
 
+/// Level 3 of the wave cascade: network-free tracks from the user's own
+/// library (likes + cached playlists). «Моя волна» must never end on an empty
+/// result, so this runs whenever the online pool came back thin.
+fn local_fallback_tracks(state: &AppState, want: usize, skip: &HashSet<String>) -> Vec<Track> {
+    let mut out: Vec<Track> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let Some(lib) = state.get_cached_library() else {
+        return out;
+    };
+    {
+        let mut push = |t: &crate::models::Track, out: &mut Vec<Track>| {
+            if out.len() >= want || t.artist.trim().is_empty() || t.title.trim().is_empty() {
+                return;
+            }
+            if !music_duration_ok(t.duration) {
+                return;
+            }
+            let key = norm_key(&t.artist, &t.title);
+            if skip.contains(&key) || !seen.insert(key) {
+                return;
+            }
+            out.push(t.clone());
+        };
+        for t in &lib.liked {
+            push(t, &mut out);
+        }
+        for pl in &lib.playlists {
+            let cache = state
+                .get_cached_playlist(&pl.id)
+                .or_else(|| state.get_cached_playlist(&format!("spotify_{}", pl.id)));
+            if let Some(cache) = cache {
+                for t in &cache.tracks {
+                    push(t, &mut out);
+                }
+            }
+        }
+    }
+    out
+}
+
 #[tauri::command]
 pub async fn wave_generate(
     state: State<'_, AppState>,
@@ -1903,6 +1932,10 @@ pub async fn wave_generate(
     let mut pool: Vec<Candidate> = Vec::new();
 
     // ---- Seeds / seed discovery ----------------------------------------
+    // Bounded discovery: a slow upstream must never hold «Моя волна» for
+    // minutes. Whatever arrived within 2.5 s is kept, the rest is topped up
+    // from charts + a guaranteed local library fallback below.
+    let _ = tokio::time::timeout(Duration::from_millis(2500), async {
     let mut seed_artists: Vec<String> = Vec::new();
     if let Some(s) = &seed {
         let artist = primary_artist_name(&s.artist);
@@ -2070,10 +2103,22 @@ pub async fn wave_generate(
         deezer_chart(&client, &mut pool).await;
         gather_genre_queries(&client, &["pop hits", "хиты"], country, &mut pool).await;
     }
+    })
+    .await;
 
-    // ---- Real BPM for tempo-sensitive filters --------------------------
-    if !filters.mood.is_empty() || !filters.activity.is_empty() {
-        enrich_bpm(&client, &mut pool).await;
+    // ---- Level 2: instant charts if discovery came back thin ------------
+    if pool.len() < 12 {
+        let top_up = async {
+            deezer_chart(&client, &mut pool).await;
+            if language == "На русском" {
+                gather_genre_queries(&client, &["русские хиты", "русская поп-музыка"], "ru", &mut pool)
+                    .await;
+                pool.extend(itunes_search(&client, "русская музыка", "ru", 25).await);
+            } else {
+                gather_genre_queries(&client, &["top hits", "pop hits"], country, &mut pool).await;
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_millis(2500), top_up).await;
     }
 
     // ---- Filter + score + select ---------------------------------------
@@ -2093,9 +2138,10 @@ pub async fn wave_generate(
         &excluded,
     );
     let selected = if ranked.len() < want / 2 {
-        // Last-resort popular chart (never random background junk).
+        // Last-resort popular chart (never random background junk), bounded to 2 s
+        // so even an empty taste profile returns within a few seconds.
         let mut fallback = Vec::new();
-        deezer_chart(&client, &mut fallback).await;
+        let _ = tokio::time::timeout(Duration::from_millis(2000), deezer_chart(&client, &mut fallback)).await;
         filter_and_score(
             fallback,
             &filters,
@@ -2111,7 +2157,7 @@ pub async fn wave_generate(
     };
     let picked = select_tracks(selected, &character, want);
 
-    let tracks: Vec<Track> = picked
+    let mut tracks: Vec<Track> = picked
         .into_iter()
         .map(|c| {
             let artist = sanitize_id_part(&c.artist);
@@ -2127,6 +2173,17 @@ pub async fn wave_generate(
             }
         })
         .collect();
+
+    // ---- Level 3: guaranteed local fallback (0 network requests) --------
+    if tracks.len() < 3 {
+        let mut skip: HashSet<String> = HashSet::new();
+        for t in &tracks {
+            skip.insert(norm_key(&t.artist, &t.title));
+            skip.insert(norm_key(&primary_artist_name(&t.artist), &t.title));
+        }
+        let local = local_fallback_tracks(&state, want.saturating_sub(tracks.len()).max(3), &skip);
+        tracks.extend(local);
+    }
 
     Ok(tracks)
 }

@@ -6,6 +6,17 @@ import { WaveCanvas } from "./WaveCanvas";
 import { AddToPlaylist } from "./AddToPlaylist";
 import { ArtistLinks } from "./ArtistLinks";
 import { Cover } from "./Cover";
+import { useTrackMeta } from "../lib/trackMeta";
+import type { Track } from "../types";
+
+function MetaArtistLinks({ artist, title }: { artist: string; title: string }) {
+  const meta = useTrackMeta(artist, title);
+  return <ArtistLinks artist={artist} title={title} artists={meta?.artists} />;
+}
+
+function WaveArtists({ track }: { track: Track }) {
+  return <MetaArtistLinks artist={track.artist} title={track.title} />;
+}
 
 function Chip({ active, onClick, children }: { active: boolean; onClick: () => void; children: React.ReactNode }) {
   return (
@@ -91,7 +102,7 @@ export function MyWaveView() {
               {track?.cover ? <Cover src={track.cover} trackId={track.id} alt={track.title} className="h-11 w-11 shrink-0" rounded="rounded-lg" /> : null}
               <div className="min-w-0 text-left">
                 <div className="truncate text-[15px] font-semibold text-white">{track?.title ?? "Моя волна"}</div>
-                <div className="truncate text-[12.5px] text-white/55">{track ? <ArtistLinks artist={track.artist} title={track.title} /> : "Нажмите Play, чтобы запустить поток"}</div>
+                <div className="truncate text-[12.5px] text-white/55">{track ? <WaveArtists track={track} /> : "Нажмите Play, чтобы запустить поток"}</div>
               </div>
             </div>
 
@@ -143,7 +154,7 @@ export function MyWaveView() {
                 <div key={`${t.artist}-${t.title}-${i}`} className="flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 hover:bg-white/[0.05]">
                   <button type="button" onClick={() => wave.replayRecent(t.artist, t.title)} className="min-w-0 flex-1 text-left">
                     <div className="truncate text-[12.5px] font-medium text-white/85">{t.title}</div>
-                    <div className="truncate text-[11px] text-white/45"><ArtistLinks artist={t.artist} title={t.title} /></div>
+                    <div className="truncate text-[11px] text-white/45"><MetaArtistLinks artist={t.artist} title={t.title} /></div>
                   </button>
                   <button type="button" aria-label="Лайк" onClick={() => wave.likeRecent(t.artist, t.title)} className="flex h-7 w-7 items-center justify-center rounded-full text-white/55 hover:bg-white/[0.08] hover:text-[#ff6f8d]">❤️</button>
                   <span className="group"><AddToPlaylist track={{ id: `spotify::${t.artist}::${t.title}`, title: t.title, artist: t.artist, album: "", cover: "", duration: 0 }} /></span>

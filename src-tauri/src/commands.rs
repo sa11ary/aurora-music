@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::time::Duration;
 
 use tauri::{AppHandle, Emitter, Manager, State};
 use url::Url;
@@ -325,15 +326,16 @@ pub async fn resolve_track(
     state: State<'_, AppState>,
     video_id: String,
     expected_duration_sec: Option<u32>,
+    generation: Option<u64>,
 ) -> Result<String, String> {
     // Spotify-sourced tracks carry `spotify::<artist>::<title>`; resolve audio via YouTube.
     if let Some(rest) = video_id.strip_prefix("spotify::") {
         let mut parts = rest.splitn(2, "::");
         let artist = parts.next().unwrap_or_default();
         let title = parts.next().unwrap_or_default();
-        return resolve_spotify(&state, artist, title, expected_duration_sec).await;
+        return resolve_spotify(&state, artist, title, expected_duration_sec, generation).await;
     }
-    ytdlp::resolve(&state, &video_id).await
+    ytdlp::resolve(&state, &video_id, generation).await
 }
 
 async fn resolve_spotify(
@@ -341,11 +343,12 @@ async fn resolve_spotify(
     artist: &str,
     title: &str,
     expected_duration_sec: Option<u32>,
+    generation: Option<u64>,
 ) -> Result<String, String> {
     let query = format!("{artist} - {title}");
     let cache_key = format!("{artist}::{title}");
     // Source-verified music only. `yt-dlp` gets `ytsearch5`, strict duration/category/channel filters.
-    ytdlp::resolve_query_stream(state, &cache_key, &query, expected_duration_sec).await
+    ytdlp::resolve_query_stream(state, &cache_key, &query, expected_duration_sec, generation).await
 }
 
 #[tauri::command]
@@ -457,6 +460,351 @@ pub async fn album_for_track(
     cache.insert(key, out.clone());
     write_album_cache(&state, &cache);
     Ok(out) // negative cache avoids repeats; caller keeps `album`/hides placeholder
+}
+
+// ---- Lazy full artists + album (`metadata_cache.json`) -------------------
+//
+// YouTube only exposes the upload channel, so feats are reconstructed from
+// open metadata: Deezer `artist.name` + `contributors[] + title` and Apple
+// iTunes `artistName` (RU/CIS). Results are merged with the frontend
+// `parseTrackArtists()` and cached on disk so every table row / dock / queue
+// shows ALL artists without extra network round-trips.
+
+#[derive(serde::Serialize, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackMeta {
+    pub album: String,
+    pub artists: Vec<String>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct TrackMetaEntry {
+    album: String,
+    artists: Vec<String>,
+    at: i64,
+}
+
+fn metadata_cache_path(state: &AppState) -> std::path::PathBuf {
+    state.auth_path.with_file_name("metadata_cache.json")
+}
+
+/// One in-memory store for the whole process: rows / dock / queue / wave can
+/// request metadata concurrently, so entries are upserted under a mutex and the
+/// disk file is rewritten from the merged map (no lost updates, no read-per-call).
+struct MetaStore {
+    loaded: bool,
+    map: HashMap<String, TrackMetaEntry>,
+}
+
+fn meta_store() -> &'static std::sync::Mutex<MetaStore> {
+    static CELL: std::sync::OnceLock<std::sync::Mutex<MetaStore>> = std::sync::OnceLock::new();
+    CELL.get_or_init(|| {
+        std::sync::Mutex::new(MetaStore {
+            loaded: false,
+            map: HashMap::new(),
+        })
+    })
+}
+
+fn meta_get(state: &AppState, key: &str) -> Option<TrackMetaEntry> {
+    let mut store = meta_store().lock().unwrap();
+    if !store.loaded {
+        store.map = std::fs::read_to_string(metadata_cache_path(state))
+            .ok()
+            .and_then(|r| serde_json::from_str(&r).ok())
+            .unwrap_or_default();
+        store.loaded = true;
+    }
+    store.map.get(key).cloned()
+}
+
+fn meta_upsert(state: &AppState, key: String, entry: TrackMetaEntry) {
+    let mut store = meta_store().lock().unwrap();
+    if !store.loaded {
+        store.map = std::fs::read_to_string(metadata_cache_path(state))
+            .ok()
+            .and_then(|r| serde_json::from_str(&r).ok())
+            .unwrap_or_default();
+        store.loaded = true;
+    }
+    store.map.insert(key, entry);
+    let p = metadata_cache_path(state);
+    if let Some(parent) = p.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(j) = serde_json::to_string(&store.map) {
+        let _ = std::fs::write(p, j);
+    }
+}
+
+fn meta_key(artist: &str, title: &str) -> String {
+    let clean = crate::ytdlp::clean_track_title(title);
+    let key = format!("{}::{}", artist.trim().to_lowercase(), clean.trim().to_lowercase());
+    key.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn has_cyrillic(text: &str) -> bool {
+    text.chars().any(|c| matches!(c, '\u{0400}'..='\u{04FF}'))
+}
+
+fn collapse_spaces(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn clean_artist_token(raw: &str) -> String {
+    let mut s = collapse_spaces(raw);
+    let lower = s.to_lowercase();
+    for lead in [
+        "feat.", "feat ", "ft.", "ft ", "featuring ", "with ", "prod. ", "prod ",
+        "при уч. ", "при уч ", "уч. ", "уч ", "official ", "audio ", "video ",
+    ] {
+        if lower.starts_with(lead) {
+            s = collapse_spaces(&s[lead.len()..]);
+            break;
+        }
+    }
+    let lower = s.to_lowercase();
+    for suffix in [" - topic", " - vevo", " vevo", " official video", " official audio", " official", " topic"] {
+        if lower.ends_with(suffix) {
+            let keep = s.len() - suffix.len();
+            s.truncate(keep);
+            break;
+        }
+    }
+    s.trim_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '-' | '–' | '—' | ',' | ';' | '&' | '/' | '|' | '.')
+    })
+    .to_string()
+}
+
+/// Split `"A, B & C feat. D при уч. E"` into individual artist tokens.
+fn split_artist_tokens(raw: &str) -> Vec<String> {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut tokens: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if matches!(c, ',' | '&' | '×' | ';' | '/' | '|') {
+            tokens.push(std::mem::take(&mut current));
+            i += 1;
+            continue;
+        }
+        if c.is_whitespace() {
+            let rest: String = chars[i..].iter().collect();
+            let lower = rest.to_lowercase();
+            let mut matched = 0usize;
+            for sep in [
+                " featuring", " feat", " ft", " при уч", " уч", " x",
+            ] {
+                if lower.starts_with(sep) {
+                    matched = sep.chars().count();
+                    break;
+                }
+            }
+            if matched > 0 {
+                tokens.push(std::mem::take(&mut current));
+                i += matched;
+                continue;
+            }
+        }
+        current.push(c);
+        i += 1;
+    }
+    tokens.push(current);
+    tokens
+}
+
+fn merge_artist(out: &mut Vec<String>, seen: &mut std::collections::HashSet<String>, raw: &str) {
+    for token in split_artist_tokens(raw) {
+        let name = clean_artist_token(&token);
+        if name.is_empty() {
+            continue;
+        }
+        let lower = name.to_lowercase();
+        if matches!(
+            lower.as_str(),
+            "feat" | "ft" | "featuring" | "with" | "prod" | "при" | "уч" | "official" | "audio" | "video"
+        ) {
+            continue;
+        }
+        let key = lower.trim().to_string();
+        if key.is_empty() || !seen.insert(key) {
+            continue;
+        }
+        out.push(name);
+    }
+}
+
+/// Featured artists inside `Song (feat. X) [ft. Y]` and trailing `feat. Z`.
+fn merge_title_features(out: &mut Vec<String>, seen: &mut std::collections::HashSet<String>, title: &str) {
+    let mut idx = 0usize;
+    while let Some(rel) = title[idx..].find(['(', '[']) {
+        let start = idx + rel;
+        let Some(close_rel) = title[start..].find([')', ']']) else { break; };
+        let inner = &title[start + 1..start + close_rel];
+        let lower = inner.to_lowercase();
+        if lower.contains("feat") || lower.contains("ft.") || lower.contains("with")
+            || lower.contains("при уч") || lower.contains("уч.")
+        {
+            merge_artist(out, seen, inner);
+        }
+        idx = start + close_rel + 1;
+        if idx >= title.len() {
+            break;
+        }
+    }
+    let lower = title.to_lowercase();
+    for marker in [" feat. ", " feat ", " ft. ", " ft ", " featuring ", " при уч. ", " при уч ", " уч. ", " уч "] {
+        if let Some(pos) = lower.rfind(marker) {
+            let tail = &title[pos + marker.len()..];
+            // Stop at a bracket / dash that likely starts a suffix, not an artist.
+            let tail = tail.split(['(', '[', ')', ']']).next().unwrap_or(tail);
+            merge_artist(out, seen, tail);
+        }
+    }
+}
+
+async fn deezer_meta_lookup(
+    state: &AppState,
+    artist: &str,
+    title: &str,
+) -> (String, Vec<String>) {
+    let clean = crate::ytdlp::clean_track_title(title);
+    let q = format!("{artist} {clean}");
+    let enc: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
+    let url = format!("https://api.deezer.com/search?q={enc}&limit=1");
+    let mut album = String::new();
+    let mut artists: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let request = state.http.get(url).send();
+    let Ok(Ok(res)) = tokio::time::timeout(Duration::from_secs(4), request).await else {
+        return (album, artists);
+    };
+    if !res.status().is_success() {
+        return (album, artists);
+    }
+    let Ok(Ok(json)) = tokio::time::timeout(Duration::from_secs(4), res.json::<serde_json::Value>()).await else {
+        return (album, artists);
+    };
+    let Some(first) = json["data"].as_array().and_then(|a| a.first()) else {
+        return (album, artists);
+    };
+    album = first["album"]["title"].as_str().unwrap_or_default().to_string();
+    if let Some(name) = first["artist"]["name"].as_str() {
+        merge_artist(&mut artists, &mut seen, name);
+    }
+    if let Some(list) = first["contributors"].as_array() {
+        for c in list {
+            if let Some(name) = c["name"].as_str() {
+                merge_artist(&mut artists, &mut seen, name);
+            }
+        }
+    }
+    if let Some(t) = first["title"].as_str() {
+        merge_title_features(&mut artists, &mut seen, t);
+    }
+    (album, artists)
+}
+
+async fn itunes_meta_lookup(
+    state: &AppState,
+    artist: &str,
+    title: &str,
+) -> (String, Vec<String>) {
+    let clean = crate::ytdlp::clean_track_title(title);
+    let q = format!("{artist} {clean}");
+    let enc: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
+    let url = format!(
+        "https://itunes.apple.com/search?term={enc}&country=ru&media=music&entity=song&limit=3"
+    );
+    let mut album = String::new();
+    let mut artists: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let request = state.http.get(url).send();
+    let Ok(Ok(res)) = tokio::time::timeout(Duration::from_secs(4), request).await else {
+        return (album, artists);
+    };
+    if !res.status().is_success() {
+        return (album, artists);
+    }
+    let Ok(Ok(json)) = tokio::time::timeout(Duration::from_secs(4), res.json::<serde_json::Value>()).await else {
+        return (album, artists);
+    };
+    let Some(first) = json["results"].as_array().and_then(|a| a.first()) else {
+        return (album, artists);
+    };
+    album = first["collectionName"].as_str().unwrap_or_default().to_string();
+    if let Some(name) = first["artistName"].as_str() {
+        merge_artist(&mut artists, &mut seen, name);
+    }
+    if let Some(t) = first["trackName"].as_str() {
+        merge_title_features(&mut artists, &mut seen, t);
+    }
+    (album, artists)
+}
+
+#[tauri::command]
+pub async fn track_metadata(
+    state: State<'_, AppState>,
+    artist: String,
+    title: String,
+) -> Result<TrackMeta, String> {
+    if artist.trim().is_empty() || title.trim().is_empty() {
+        return Ok(TrackMeta::default());
+    }
+    let key = meta_key(&artist, &title);
+    let now = crate::state::now_unix();
+    if let Some(hit) = meta_get(&state, &key) {
+        let ttl = if hit.artists.len() > 1 || !hit.album.is_empty() { 180 * 86_400 } else { 7 * 86_400 };
+        if now.saturating_sub(hit.at) < ttl {
+            return Ok(TrackMeta { album: hit.album, artists: hit.artists });
+        }
+    }
+
+    let (mut album, mut artists) = deezer_meta_lookup(&state, &artist, &title).await;
+    let needs_itunes = has_cyrillic(&artist) || has_cyrillic(&title) || artists.len() < 2;
+    if needs_itunes {
+        let (it_album, it_artists) = itunes_meta_lookup(&state, &artist, &title).await;
+        if album.trim().is_empty() {
+            album = it_album;
+        }
+        let mut merged = artists;
+        for name in it_artists {
+            let k = name.to_lowercase().trim().to_string();
+            if k.is_empty() || merged.iter().any(|x| x.to_lowercase().trim() == k) {
+                continue;
+            }
+            merged.push(name);
+        }
+        artists = merged;
+    }
+    if album.trim().is_empty() {
+        album = read_album_cache(&state).get(&key).cloned().unwrap_or_default();
+    }
+
+    // Always keep the original (YouTube) artist first: Deezer's `data[0]` can
+    // point at a different song with a similar title, but the uploader name is
+    // still the most trustworthy hint. Extra names are appended without dups.
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut ordered: Vec<String> = Vec::new();
+    merge_artist(&mut ordered, &mut seen, &artist);
+    for name in artists {
+        let k = name.to_lowercase().trim().to_string();
+        if k.is_empty() || !seen.insert(k) {
+            continue;
+        }
+        ordered.push(name);
+    }
+    artists = ordered;
+
+    meta_upsert(
+        state.inner(),
+        key,
+        TrackMetaEntry { album: album.clone(), artists: artists.clone(), at: now },
+    );
+    Ok(TrackMeta { album, artists })
 }
 
 // ---- Local playlists (`%APPDATA%\com.aurora.music\local_playlists.json`) ----

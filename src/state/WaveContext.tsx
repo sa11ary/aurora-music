@@ -151,14 +151,33 @@ export function WaveProvider({ children }: { children: ReactNode }) {
     setSeed(s); seedRef.current = s;
     setRunning(true); runningRef.current = true;
     setAdjusting(true); adjustingRef.current = true;
+    setLoadingMore(false); loadingMoreRef.current = false;
     player.setWaveMode(true);
     player.clearUpNext(); // clear old preloaded queue + prefetch buffer immediately
     lastRecordedRef.current = null;
+    // Failsafe: the wave UI must never show «Перестраиваем волну...» forever,
+    // even if the backend/owner of the promise wedges.
+    const failsafe = window.setTimeout(() => {
+      adjustingRef.current = false;
+      setAdjusting(false);
+      loadingMoreRef.current = false;
+      setLoadingMore(false);
+    }, 6500);
+    let thin = false;
     try {
       const tracks = await api.waveGenerate(filtersRef.current, s, 24, []);
-      if (tracks.length > 0) { player.playFrom(tracks, 0); }
+      if (!runningRef.current) return;
+      const list = Array.isArray(tracks) ? tracks : [];
+      thin = list.length < 10;
+      // Play the first ready track immediately; the rest is already queued.
+      if (list.length > 0) player.playFrom(list, 0);
     } catch { /* silently skip in Моя волна; no `Не найдено на YouTube` / `Не удалось получить аудио` */ }
-    finally { adjustingRef.current = false; setAdjusting(false); }
+    finally {
+      window.clearTimeout(failsafe);
+      adjustingRef.current = false; setAdjusting(false);
+      // Thin result → top up the tail in the background (never before playback).
+      if (runningRef.current && thin) window.setTimeout(() => { void ensureMoreRef.current(); }, 0);
+    }
   }, [player]);
 
   const stopWave = useCallback(() => { setRunning(false); runningRef.current = false; player.setWaveMode(false); }, [player]);

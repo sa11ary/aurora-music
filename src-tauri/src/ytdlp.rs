@@ -1,7 +1,12 @@
 use std::{
+    collections::HashMap,
     ffi::OsString,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        OnceLock, RwLock,
+    },
     time::Duration,
 };
 
@@ -252,8 +257,8 @@ fn friendly_error(stderr: &str) -> String {
 
 /// Fast YouTube extraction: force IPv4, no playlist, no warnings, no cert checks,
 /// short socket timeout, best available audio. (No restrictive `player_client`.)
-pub const FAST_FORMAT: &str = "bestaudio/best";
-pub const STREAM_TTL_SECS: i64 = 12_600; // 3.5 hours
+pub const FAST_FORMAT: &str = "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio";
+pub const STREAM_TTL_SECS: i64 = 14_400; // 4 hours in-memory + on-disk stream cache
 pub const MAX_CACHE_BYTES: u64 = 1_536 * 1024 * 1024; // 1.5 GB
 pub const TARGET_CACHE_BYTES: u64 = 1_200 * 1024 * 1024; // shrink to 1.2 GB
 
@@ -292,26 +297,67 @@ pub struct StreamEntry { pub stream_url: String, pub expires_at: i64 }
 
 fn now_unix() -> i64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0) }
 
-fn read_stream_cache(state: &AppState) -> std::collections::HashMap<String, StreamEntry> {
+/// In-memory direct-stream cache (`<150 ms` replays, survives disk reads).
+/// Disk `stream_cache.json` stays as a warm-start companion; the hot path never
+/// touches the filesystem for a hit.
+fn mem_stream_cache() -> &'static RwLock<HashMap<String, StreamEntry>> {
+    static CELL: OnceLock<RwLock<HashMap<String, StreamEntry>>> = OnceLock::new();
+    CELL.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn read_stream_cache(state: &AppState) -> HashMap<String, StreamEntry> {
     std::fs::read_to_string(stream_cache_path(state)).ok().and_then(|r| serde_json::from_str(&r).ok()).unwrap_or_default()
 }
-fn write_stream_cache(state: &AppState, cache: &std::collections::HashMap<String, StreamEntry>) {
+fn write_stream_cache(state: &AppState, cache: &HashMap<String, StreamEntry>) {
     let path = stream_cache_path(state);
     if let Some(parent) = path.parent() { let _ = std::fs::create_dir_all(parent); }
     if let Ok(json) = serde_json::to_string(cache) { let _ = std::fs::write(path, json); }
 }
 fn stream_cache_get(state: &AppState, video_id: &str) -> Option<String> {
-    let cache = read_stream_cache(state); let e = cache.get(video_id)?;
-    if e.expires_at > now_unix() && !e.stream_url.is_empty() { Some(e.stream_url.clone()) } else { None }
+    let now = now_unix();
+    // 1) hot in-memory cache
+    if let Ok(mem) = mem_stream_cache().read() {
+        if let Some(e) = mem.get(video_id) {
+            if e.expires_at > now && !e.stream_url.is_empty() { return Some(e.stream_url.clone()); }
+        }
+    }
+    // 2) warm disk cache -> promote into memory
+    let disk = read_stream_cache(state);
+    if let Some(e) = disk.get(video_id) {
+        if e.expires_at > now && !e.stream_url.is_empty() {
+            if let Ok(mut mem) = mem_stream_cache().write() { mem.insert(video_id.to_string(), e.clone()); }
+            return Some(e.stream_url.clone());
+        }
+    }
+    None
 }
 fn stream_cache_put(state: &AppState, video_id: &str, stream_url: &str) {
+    let entry = StreamEntry { stream_url: stream_url.to_string(), expires_at: now_unix() + STREAM_TTL_SECS };
+    if let Ok(mut mem) = mem_stream_cache().write() { mem.insert(video_id.to_string(), entry.clone()); }
     let mut cache = read_stream_cache(state);
-    cache.insert(video_id.to_string(), StreamEntry { stream_url: stream_url.to_string(), expires_at: now_unix() + STREAM_TTL_SECS });
+    cache.insert(video_id.to_string(), entry);
     write_stream_cache(state, &cache);
 }
 /// On playback error from a cached link: delete entry + next `resolve` fetches fresh.
 pub fn invalidate_stream(state: &AppState, video_id: &str) {
+    if let Ok(mut mem) = mem_stream_cache().write() { mem.remove(video_id); }
     let mut cache = read_stream_cache(state); cache.remove(video_id); write_stream_cache(state, &cache);
+}
+
+// ---- Play-request generations (fast clicking) ---------------------------
+// The renderer bumps a monotonically increasing id for every foreground play.
+// Every `yt-dlp` resolution carries the generation it was started for; stale
+// results are dropped and never written into the caches, so 3–5 rapid clicks
+// cannot make the latest track wait on older extractions.
+static PLAY_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+pub fn note_generation(generation: u64) {
+    if generation == 0 { return; }
+    PLAY_GENERATION.fetch_max(generation, Ordering::SeqCst);
+}
+pub fn is_stale_generation(generation: Option<u64>) -> bool {
+    let Some(g) = generation.filter(|g| *g > 0) else { return false; };
+    g < PLAY_GENERATION.load(Ordering::SeqCst)
 }
 
 /// Drop `search_cache` (+ legacy `spotify_to_youtube`) entries mapping anything to `video_id`.
@@ -489,17 +535,20 @@ async fn run_get_url(state: &AppState, url: &str) -> Result<String, String> {
     Ok(url)
 }
 
-pub async fn resolve(state: &AppState, video_id: &str) -> Result<String, String> {
+pub async fn resolve(state: &AppState, video_id: &str, generation: Option<u64>) -> Result<String, String> {
     validate_id(video_id)?;
+    note_generation(generation.unwrap_or(0));
+    if is_stale_generation(generation) { return Err("STALE_REQUEST".into()); }
 
     // 0 ms: local cached audio file.
     if let Some(path) = find_cached_audio(state, video_id) { touch(&path); return Ok(path); }
 
-    // fast: cached direct stream URL (<1.5 GB cache file).
+    // fast: cached direct stream URL (in-memory RwLock, <150 ms).
     if let Some(url) = stream_cache_get(state, video_id) { spawn_local_download(state, video_id); return Ok(crate::audio_proxy::proxied_or_direct(&url)); }
 
     // ensure binary (cached in memory), then `yt-dlp ... -g` fast.
     let _binary = ensure_binary(state, None).await.ok_or("YTDLP_MISSING: yt-dlp not found and auto-download failed")?;
+    if is_stale_generation(generation) { return Err("STALE_REQUEST".into()); }
     let url = match run_get_url(state, &watch_url(video_id)).await {
         Ok(u) => u,
         Err(e) => {
@@ -508,6 +557,8 @@ pub async fn resolve(state: &AppState, video_id: &str) -> Result<String, String>
             return Err(e);
         }
     };
+    // A newer play request has superseded this one: don't poison caches.
+    if is_stale_generation(generation) { return Err("STALE_REQUEST".into()); }
     stream_cache_put(state, video_id, &url);
     spawn_local_download(state, video_id); // background: save local for 0 ms replay + LRU 1.5GB->1.2GB
     Ok(crate::audio_proxy::proxied_or_direct(&url))
@@ -621,35 +672,30 @@ fn music_video_score(v: &serde_json::Value, expected_duration_sec: Option<u32>) 
     Some(score)
 }
 
-async fn validate_cached_music_id(state: &AppState, video_id: &str, expected_duration_sec: Option<u32>) -> bool {
-    let mut cmd = ytdlp_command(); apply_fast_flags(&mut cmd); apply_cookies(&mut cmd, state);
-    let output = match tokio::time::timeout(Duration::from_secs(12), cmd
-        .arg("--print-json").arg("--skip-download").arg(watch_url(video_id))
-        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true)
-        .output()).await { Ok(Ok(o)) if o.status.success() => o, _ => return false };
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let Some(line) = stdout.lines().find(|l| l.trim_start().starts_with('{')) else { return false; };
-    let Ok(json) = serde_json::from_str::<serde_json::Value>(line.trim()) else { return false; };
-    music_video_score(&json, expected_duration_sec).is_some()
-}
-
 pub async fn resolve_query_stream(
     state: &AppState,
     cache_key: &str,
     query: &str,
     expected_duration_sec: Option<u32>,
+    generation: Option<u64>,
 ) -> Result<String, String> {
     let nkey = normalize_query(query); let akey = normalize_query(cache_key);
+    note_generation(generation.unwrap_or(0));
+    if is_stale_generation(generation) { return Err("STALE_REQUEST".into()); }
     let _binary = ensure_binary(state, None).await.ok_or("YTDLP_MISSING")?;
 
-    // Reuse cache ONLY if it still passes the current music + duration checks.
+    // Cached video id: return the already-verified stream immediately. The id was
+    // music/duration-checked when it was stored, so no extra 12 s `--print-json`
+    // round-trip before playback (this was the "вечный поиск треков" bottleneck).
     if let Some(vid) = find_search(state, cache_key, query) {
-        if validate_cached_music_id(state, &vid, expected_duration_sec).await {
-            if let Some(p) = find_cached_audio(state, &vid) { return Ok(p); }
-            if let Some(url) = stream_cache_get(state, &vid) { spawn_local_download(state, &vid); return Ok(crate::audio_proxy::proxied_or_direct(&url)); }
-            // Continue to a fresh stream URL for an already verified `vid`.
+        if let Some(p) = find_cached_audio(state, &vid) { return Ok(p); }
+        if let Some(url) = stream_cache_get(state, &vid) { spawn_local_download(state, &vid); return Ok(crate::audio_proxy::proxied_or_direct(&url)); }
+        if !is_stale_generation(generation) {
             if let Ok(url) = run_get_url(state, &watch_url(&vid)).await {
-                stream_cache_put(state, &vid, &url); spawn_local_download(state, &vid); return Ok(crate::audio_proxy::proxied_or_direct(&url));
+                if !is_stale_generation(generation) {
+                    stream_cache_put(state, &vid, &url); spawn_local_download(state, &vid);
+                    return Ok(crate::audio_proxy::proxied_or_direct(&url));
+                }
             }
         }
     }
@@ -680,6 +726,7 @@ pub async fn resolve_query_stream(
             let video_id = v["id"].as_str().unwrap_or_default().trim().to_string();
             let stream = stream_url(&v).unwrap_or_default();
             if !video_id.is_empty() && validate_id(&video_id).is_ok() && !stream.is_empty() {
+                if is_stale_generation(generation) { return Err("STALE_REQUEST".into()); }
                 let mut search = read_search_cache(state); search.insert(nkey.clone(), video_id.clone()); search.insert(akey.clone(), video_id.clone()); write_search_cache(state, &search);
                 let legacy_path = app_data_of(state).join("spotify_to_youtube.json");
                 if let Ok(raw)=std::fs::read_to_string(&legacy_path) { if let Ok(mut legacy)=serde_json::from_str::<std::collections::HashMap<String,String>>(&raw){ legacy.insert(cache_key.to_string(),video_id.clone()); if let Ok(j)=serde_json::to_string(&legacy){let _=std::fs::write(legacy_path,j);} } }

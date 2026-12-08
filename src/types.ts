@@ -9,6 +9,8 @@ export interface Track {
   playlistItemId?: string | null;
   /** «Умное перемешивание» temporary recommended insertion (not saved to source playlist). */
   smartInserted?: boolean;
+  /** All artists (incl. feats) from Deezer / Apple iTunes metadata, when known. */
+  artists?: string[];
 }
 
 export interface Playlist {

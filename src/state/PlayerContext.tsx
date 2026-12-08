@@ -86,6 +86,9 @@ function fisherYates<T>(input: T[]): T[] {
   return result;
 }
 
+/** Junk the smart mixer must never insert: karaoke / covers / slowed / live rips. */
+const SMART_JUNK_RE = /karaoke|cover|slowed|reverb|nightcore|\blive\b/i;
+
 interface PlayerContextValue {
   track: Track | null;
   queue: Track[];
@@ -176,6 +179,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const [audioBEl, setAudioBEl] = useState<HTMLAudioElement | null>(null);
   const resolvedRef = useRef(new Map<string, string>());
   const retryStreamRef = useRef<Set<string>>(new Set());
+  // Monotonic foreground-play id: every click bumps it, the Rust resolver drops
+  // older `yt-dlp` results so quick track switching can never stall the last one.
+  const playGenerationRef = useRef(0);
   const skippedTrackIds = useRef<Set<string>>(new Set()); // «Моя волна» silently skipped (session)
   const recordedListeningRef = useRef<string | null>(null); // count once per track after 30s
   const seekedCurrentTrackRef = useRef(false); // early-skip only if no rewind/seek on current track
@@ -319,20 +325,40 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  /** Low-frequency lookahead: resolve ONLY the next track, 1.2 s after the current starts. */
+  /** Low-frequency lookahead: warm the next TWO tracks, 500 ms apart. */
   const schedulePrefetch = useCallback((token: number) => {
     if (prefetchTimerRef.current !== null) window.clearTimeout(prefetchTimerRef.current);
     prefetchTimerRef.current = window.setTimeout(() => {
       prefetchTimerRef.current = null;
       if (token !== loadToken.current) return;
-      const upcoming = upNextRef.current[0] ?? queueRef.current[indexRef.current + 1];
-      if (!upcoming || upcoming.id === trackRef.current?.id) return;
-      if (resolvedRef.current.has(upcoming.id)) return;
-      // One yt-dlp request at a time — no parallel bursts that trigger YouTube bot checks.
-      void api.resolve(upcoming.id, upcoming.duration || undefined)
-        .then((value) => { if (!isHttpUrl(value)) resolvedRef.current.set(upcoming.id, value); })
-        .catch(() => undefined);
-    }, 1200);
+      // Queue up to two distinct upcoming tracks (upNext overrides playlist order).
+      const upcoming: Track[] = [];
+      for (const t of [...upNextRef.current, ...queueRef.current.slice(indexRef.current + 1)]) {
+        if (!t || t.id === trackRef.current?.id) continue;
+        if (upcoming.some((x) => x.id === t.id)) continue;
+        upcoming.push(t);
+        if (upcoming.length >= 2) break;
+      }
+      // One resolve at a time with a 500 ms gap: no parallel bursts that trip
+      // YouTube bot checks, but the next two tracks are warm by the time they play.
+      const warm = (i: number) => {
+        if (i >= upcoming.length || token !== loadToken.current) return;
+        const item = upcoming[i];
+        if (resolvedRef.current.has(item.id) || skippedTrackIds.current.has(item.id)) {
+          warm(i + 1);
+          return;
+        }
+        void api.resolve(item.id, item.duration || undefined, playGenerationRef.current)
+          .then((value) => { if (!isHttpUrl(value)) resolvedRef.current.set(item.id, value); })
+          .catch(() => undefined)
+          .finally(() => {
+            if (i + 1 < upcoming.length && token === loadToken.current) {
+              window.setTimeout(() => warm(i + 1), 500);
+            }
+          });
+      };
+      warm(0);
+    }, 600);
   }, []);
 
   const crossfadeTo = useCallback(async (nextTrack: Track, secs = 4) => {
@@ -367,7 +393,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
 
     try {
       let path = resolvedRef.current.get(nextTrack.id);
-      if (!path) { path = await api.resolve(nextTrack.id, nextTrack.duration || undefined); if (!isHttpUrl(path)) resolvedRef.current.set(nextTrack.id,path); }
+      if (!path) { path = await api.resolve(nextTrack.id, nextTrack.duration || undefined, ++playGenerationRef.current); if (!isHttpUrl(path)) resolvedRef.current.set(nextTrack.id,path); }
       if (token !== loadToken.current) return;
       const src = toAudioSrc(path);
 
@@ -472,7 +498,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       try {
         let path = resolvedRef.current.get(nextTrack.id);
         if (!path) {
-          const resolvePromise = api.resolve(nextTrack.id, nextTrack.duration || undefined);
+          const generation = ++playGenerationRef.current; // supersede older clicks immediately
+          const resolvePromise = api.resolve(nextTrack.id, nextTrack.duration || undefined, generation);
           path = waveModeRef.current ? await withTimeout(resolvePromise, 5000) : await resolvePromise; // wave mode: max 5s
           // only cache local file paths for 0ms repeat; streams are re-resolved (TTL) + local fallback
           if (!isHttpUrl(path)) resolvedRef.current.set(nextTrack.id, path);
@@ -493,7 +520,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         setProgress(0);
         retryStreamRef.current.delete(nextTrack.id);
 
-        // Lookahead prefetch: exactly ONE next track, 1.2 s after this one starts.
+        // Lookahead prefetch: next TWO tracks, 500 ms apart, after this one starts.
         schedulePrefetch(token);
       } catch (error) {
         if (token !== loadToken.current) return;
@@ -517,6 +544,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         }
 
         const raw = errorMessage(error);
+        if (raw.includes("STALE_REQUEST")) return; // superseded by a newer play request — stay silent
         if (raw.includes("NEED_COOKIES")) {
           // 18+ / bot check without cookies.txt — one tidy prompt, not a raw yt-dlp dump.
           toastRef.current(
@@ -721,16 +749,19 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     shuffled.sort((a,b)=>((score.get(key(b))??0)-(score.get(key(a))??0)) * 0.35 + (Math.random()-0.5)); // weighted shuffle, not plain random-on-the-fly
     const source = currentTrack ? [currentTrack, ...shuffled.filter((t)=>t.id!==currentTrack.id)] : shuffled;
 
-    // recommendations: 1 per 2–3 source tracks; don't alter saved playlist
+    // recommendations: 8–12 smart picks, inserted after EVERY 2 source tracks.
     let recs: Track[] = [];
     try {
       const seedArtist = currentTrack?.artist || original[0]?.artist || ""; const exclude=[...keys,...original.map(key)];
-      const generated = await api.waveGenerate({character:"Всё подряд",mood:"",activity:"",language:"Все"}, seedArtist ? {kind:"artist",artist:seedArtist,title:"",trackId:""} : null, Math.max(8,Math.ceil(original.length/3)+4), exclude);
-      recs = generated.filter((t)=>!ids.has(t.id)&&!keys.has(key(t))).map((t)=>({...t,smartInserted:true}));
+      const recCount = Math.min(12, Math.max(8, Math.ceil(original.length / 4)));
+      const generated = await api.waveGenerate({character:"Всё подряд",mood:"",activity:"",language:"Все"}, seedArtist ? {kind:"artist",artist:seedArtist,title:"",trackId:""} : null, recCount, exclude);
+      recs = generated.filter((t)=>!ids.has(t.id)&&!keys.has(key(t))&&!SMART_JUNK_RE.test(`${t.title} ${t.artist}`)).map((t)=>({...t,smartInserted:true}));
     } catch { /* recommendations best-effort; still smart-shuffle local */ }
 
-    const working: Track[] = []; let recIdx=0; let since=0; let chunk=0; const sourceRest = source.slice(currentTrack?1:0); if(currentTrack) working.push(currentTrack);
-    for (let i=0;i<sourceRest.length;i++) { working.push(sourceRest[i]); since++; const target=2+(chunk%2); if(since>=target && recIdx<recs.length){ working.push(recs[recIdx++]); since=0; chunk++; } }
+    const working: Track[] = []; let recIdx=0; let since=0; const sourceRest = source.slice(currentTrack?1:0); if(currentTrack) working.push(currentTrack);
+    for (let i=0;i<sourceRest.length;i++) { working.push(sourceRest[i]); since++; if(since>=2 && recIdx<recs.length){ working.push(recs[recIdx++]); since=0; } }
+    // Leftover recommendations go to the tail so the smart mix never loses them.
+    while (recIdx < recs.length) working.push(recs[recIdx++]);
     setQueue(working); setIndex(0); // currently playing track remains first; source order restored on off
   }, [setIndex,setQueue]);
 
@@ -778,6 +809,34 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       // infinite wave: never stop at the end; fetch more + advance
       waveMoreRef.current?.();
       nextRef.current();
+      return;
+    }
+    if (shuffleModeRef.current === "smart" && indexRef.current >= currentQueue.length - 1) {
+      // Smart Shuffle never dead-ends: append a fresh batch of recommendations
+      // to the tail (marked ✨ in the queue), then keep going.
+      const seed = trackRef.current;
+      const known = new Set(currentQueue.map((t) => `${t.artist}::${t.title}`.toLowerCase().trim()));
+      void api
+        .waveGenerate(
+          { character: "Всё подряд", mood: "", activity: "", language: "Все" },
+          seed ? { kind: "artist", artist: seed.artist, title: "", trackId: "" } : null,
+          6,
+          [...known],
+        )
+        .then((more) => {
+          const fresh = (Array.isArray(more) ? more : [])
+            .filter((t) => {
+              const k = `${t.artist}::${t.title}`.toLowerCase().trim();
+              if (known.has(k)) return false;
+              if (SMART_JUNK_RE.test(`${t.title} ${t.artist}`)) return false;
+              known.add(k);
+              return true;
+            })
+            .map((t) => ({ ...t, smartInserted: true }));
+          if (fresh.length > 0) setQueue([...queueRef.current, ...fresh]);
+          nextRef.current();
+        })
+        .catch(() => nextRef.current());
       return;
     }
     if (repeatRef.current === "off" && indexRef.current >= currentQueue.length - 1) {

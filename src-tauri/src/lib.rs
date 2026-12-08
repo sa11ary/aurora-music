@@ -189,6 +189,7 @@ pub fn run() {
             commands::get_library,
             commands::get_playlist,
             commands::album_for_track,
+            commands::track_metadata,
             commands::search_tracks,
             commands::resolve_track,
             commands::clear_audio_cache,

@@ -8,7 +8,13 @@ import { useWave } from "../state/WaveContext";
 import { useJam } from "../state/JamContext";
 import { AddToPlaylist } from "./AddToPlaylist";
 import { ArtistLinks } from "./ArtistLinks";
+import { useTrackMeta } from "../lib/trackMeta";
 import type { Track, View } from "../types";
+
+function SpotlightArtists({ track, onNavigate }: { track: Track; onNavigate: () => void }) {
+  const meta = useTrackMeta(track.artist, track.title);
+  return <ArtistLinks artist={track.artist} title={track.title} artists={meta?.artists} onNavigate={onNavigate} />;
+}
 
 interface DeezerTrack { id: number; title: string; artist?: { name?: string }; album?: { title?: string; cover_medium?: string }; duration?: number }
 interface DeezerArtist { id: number; name: string; picture_medium?: string; nb_fan?: number }
@@ -80,7 +86,7 @@ export function Spotlight({ onClose }: { onClose: () => void }) {
               {g.items.map((item)=>{ const i=flat.indexOf(item); const sel=i===active; return (
                 <div key={item.key} data-i={i} onMouseEnter={()=>setActive(i)} onClick={()=>run(item)} className={"group flex cursor-pointer items-center gap-3 rounded-xl px-3 py-2 "+(sel?"bg-white/[0.1] text-white":"text-white/80 hover:bg-white/[0.06]")}>
                   <div className="flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-white/[0.05] text-white/45">{item.cover ? <img src={item.cover} alt="" className="h-full w-full object-cover" /> : item.kind==="artist" ? <UserRound className="h-4 w-4" /> : item.kind==="command" ? <Sparkles className="h-4 w-4" /> : item.kind==="playlist" ? <ListMusic className="h-4 w-4" /> : <Music2 className="h-4 w-4" />}</div>
-                  <div className="min-w-0 flex-1"><div className="truncate text-[13px] font-medium">{item.title}</div>{item.track ? <div className="truncate text-[11px] text-white/45"><ArtistLinks artist={item.track.artist} title={item.track.title} onNavigate={onClose} /></div> : item.subtitle && <div className="truncate text-[11px] text-white/45">{item.subtitle}</div>}</div>
+                  <div className="min-w-0 flex-1"><div className="truncate text-[13px] font-medium">{item.title}</div>{item.track ? <div className="truncate text-[11px] text-white/45"><SpotlightArtists track={item.track} onNavigate={onClose} /></div> : item.subtitle && <div className="truncate text-[11px] text-white/45">{item.subtitle}</div>}</div>
                   {item.kind==="command" ? <SlidersHorizontal className="h-3.5 w-3.5 text-white/35" /> : item.kind==="playlist" ? <CalendarRange className="h-3.5 w-3.5 text-white/35" /> : null}
                   {item.track && <span onClick={(e)=>e.stopPropagation()}><AddToPlaylist track={item.track} /></span>}
                 </div>

@@ -15,7 +15,8 @@ export const api = {
   playlist: (playlistId: string) =>
     invoke<Track[]>("get_playlist", { playlistId }),
   search: (query: string) => invoke<Track[]>("search_tracks", { query }),
-  resolve: (videoId: string, expectedDurationSec?: number) => invoke<string>("resolve_track", { videoId, expectedDurationSec }),
+  resolve: (videoId: string, expectedDurationSec?: number, generation?: number) =>
+    invoke<string>("resolve_track", { videoId, expectedDurationSec, generation }),
   palette: (url: string) => invoke<RGB[]>("get_palette", { url }),
   clearCache: () => invoke<number>("clear_audio_cache"),
   invalidateStream: (videoId: string) => invoke<void>("invalidate_stream", { videoId }),
@@ -59,6 +60,7 @@ export const api = {
   installUpdate: (downloadUrl: string) => invoke<void>("install_update", { downloadUrl }),
   openUrl: (url: string) => invoke<void>("open_external", { url }),
   albumForTrack: (artist: string, title: string) => invoke<string>("album_for_track", { artist, title }),
+  trackMetadata: (artist: string, title: string) => invoke<TrackMeta>("track_metadata", { artist, title }),
   smartPlaylists: () => invoke<Playlist[]>("smart_playlists"),
   smartCreatePlaylist: (rule: { name:string; days:number; minPlays:number; onlyLiked:boolean; artistFilter:string; limit:number; sort:string }) => invoke<Playlist>("smart_create_playlist", { name:rule.name, days:rule.days, min_plays:rule.minPlays, only_liked:rule.onlyLiked, artist_filter:rule.artistFilter, limit:rule.limit, sort:rule.sort }),
   smartPlaylistTracks: (playlistId: string) => invoke<Track[]>("smart_playlist_tracks", { id: playlistId }),
@@ -101,6 +103,9 @@ export interface WaveProfile {
 }
 
 export interface UpdateInfo { hasUpdate: boolean; version: string; currentVersion: string; notes: string; downloadUrl: string | null; releaseUrl: string | null; }
+
+/** Full artists + album reconstructed from Deezer / Apple iTunes (RU) metadata. */
+export interface TrackMeta { album: string; artists: string[]; }
 
 export function errorMessage(error: unknown): string {
   if (typeof error === "string") return error;

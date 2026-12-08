@@ -31,6 +31,7 @@ import { rgba } from "../lib/colors";
 import { Cover } from "./Cover";
 import { AddToPlaylist } from "./AddToPlaylist";
 import { ArtistLinks } from "./ArtistLinks";
+import { useTrackMeta } from "../lib/trackMeta";
 import { Equalizer } from "./Equalizer";
 import { useWave } from "../state/WaveContext";
 
@@ -44,6 +45,7 @@ export function PlayerDock() {
   useEffect(() => { const open = () => setEqOpen(true); window.addEventListener("aurora:open-equalizer", open); return () => window.removeEventListener("aurora:open-equalizer", open); }, []);
   const { progress, duration } = usePlayerProgress();
   const [hovering, setHovering] = useState(false);
+  const meta = useTrackMeta(player.track?.artist, player.track?.title);
 
   const hasTrack = Boolean(player.track);
   const palette = Array.isArray(player.palette) ? player.palette : [];
@@ -104,7 +106,7 @@ export function PlayerDock() {
               </div>
               <div className="mt-1 truncate text-[11.5px] leading-tight text-white/42">
                 {player.track?.artist ? (
-                  <ArtistLinks artist={player.track.artist} title={player.track.title} className="block truncate" />
+                  <ArtistLinks artist={player.track.artist} title={player.track.title} artists={meta?.artists} className="block truncate" />
                 ) : "Выберите трек из библиотеки"}
               </div>
             </div>

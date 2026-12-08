@@ -70,3 +70,22 @@ export function parseTrackArtists(artistRaw: string | null | undefined, titleRaw
   }
   return out;
 }
+
+/**
+ * Объединяет уже известных артистов (метаданные Deezer/iTunes) с локально
+ * разобранными: порядок — сначала метаданные, затем фиты из названия,
+ * дубликаты (без учёта регистра) выкидываются.
+ */
+export function mergeArtistNames(primary: string[] | null | undefined, parsed: string[]): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of [...(Array.isArray(primary) ? primary : []), ...parsed]) {
+    const name = stripNoise(raw);
+    if (!name) continue;
+    const key = name.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(name);
+  }
+  return out;
+}
