@@ -99,6 +99,9 @@ function fisherYates<T>(input: T[]): T[] {
 /** Playback history entry: id + queue position, so «Назад» restores the exact track. */
 interface HistoryEntry { id: string; index: number }
 
+/** Never touch queued tracks within this many slots ahead of the current one. */
+const SMART_PIN_AHEAD = 8;
+
 interface PlayerContextValue {
   track: Track | null;
   queue: Track[];
@@ -143,6 +146,8 @@ interface PlayerContextValue {
   setWaveMode: (on: boolean) => void;
   /** Remove current + remaining tracks by artist; insert replacements at current position and advance. */
   removeArtistAndReplace: (artist: string, replacements: Track[]) => void;
+  /** Hard-stop both hidden channels before a brand-new source (playlist / «Моя волна»). */
+  resetPlayback: () => void;
   /** Insert recommendations at the front of immediate up-next; returns count inserted. */
   addNextTracks: (tracks: Track[]) => number;
   /** Register a callback invoked when the wave needs more tracks appended. */
@@ -192,6 +197,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   // Monotonic foreground-play id: every click bumps it, the Rust resolver drops
   // older `yt-dlp` results so quick track switching can never stall the last one.
   const playGenerationRef = useRef(0);
+  // Renderer-side request id: hard-stops BOTH channels before a new source and
+  // makes every in-flight `loadAndPlay` abort once it no longer matches.
+  const playRequestIdRef = useRef(0);
   const skippedTrackIds = useRef<Set<string>>(new Set()); // «Моя волна» silently skipped (session)
   const recordedListeningRef = useRef<string | null>(null); // count once per track after 30s
   const seekedCurrentTrackRef = useRef(false); // early-skip only if no rewind/seek on current track
@@ -360,6 +368,44 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  /**
+   * Hard stop for a BRAND-NEW source (click on another playlist / «Моя волна»).
+   * Runs synchronously BEFORE any `await`: bumps the request id (so the old
+   * track can never resume), cancels crossfade / prefetch timers and wipes both
+   * hidden channels. Playback only starts again once a fresh stream for the
+   * current request id is resolved.
+   */
+  const prepareNewPlayback = useCallback(() => {
+    playRequestIdRef.current += 1;   // invalidates every in-flight loadAndPlay
+    loadToken.current += 1;          // cancels pending crossfade completion
+    playGenerationRef.current += 1;  // Rust drops older yt-dlp resolutions
+    clearFadeTimer();
+    if (prefetchTimerRef.current !== null) {
+      window.clearTimeout(prefetchTimerRef.current);
+      prefetchTimerRef.current = null;
+    }
+    isCrossfadingRef.current = false;
+    stopChannel(audioARef.current);
+    stopChannel(audioBRef.current);
+    audioRef.current = audioARef.current;
+    activeChannelRef.current = "A";
+    // Silence both EQ gains: no residual tail from the old crossfade channel.
+    const eq = equalizerRef.current;
+    if (eq.audioContext) {
+      const now = eq.audioContext.currentTime;
+      for (const gain of [eq.gainA, eq.gainB]) {
+        if (!gain) continue;
+        gain.gain.cancelScheduledValues(now);
+        gain.gain.setValueAtTime(0, now);
+      }
+    }
+    seekedCurrentTrackRef.current = false;
+    recordedListeningRef.current = null;
+    setProgress(0);
+    setDuration(0);
+    setPlaying(false);
+  }, [clearFadeTimer, setDuration, setPlaying, setProgress, stopChannel]);
+
   /** Low-frequency lookahead: warm exactly the NEXT track 600 ms after start. */
   const schedulePrefetch = useCallback((token: number) => {
     if (prefetchTimerRef.current !== null) window.clearTimeout(prefetchTimerRef.current);
@@ -371,9 +417,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         .find((t) => t && t.id !== trackRef.current?.id);
       if (!item) return;
       if (resolvedRef.current.has(item.id) || skippedTrackIds.current.has(item.id)) return;
-      // One lightweight resolve: the stream URL lands in the in-memory Rust
-      // cache, so pressing «Следующий» starts almost instantly.
-      void api.resolve(item.id, item.duration || undefined, playGenerationRef.current)
+      // Warm the stream URL in the Rust cache. Tracks without a YouTube id
+      // (`spotify::<artist>::<title>` from Smart Shuffle / «Моя волна») are
+      // resolved via the fast `ytsearch1` path server-side. No play generation
+      // here, so a later click can't invalidate the background warm-up.
+      void api.resolve(item.id, item.duration || undefined, undefined)
         .then((value) => { if (!isHttpUrl(value)) resolvedRef.current.set(item.id, value); })
         .catch(() => undefined);
     }, 600);
@@ -478,6 +526,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       }
 
       const token = ++loadToken.current; recordedListeningRef.current = null; seekedCurrentTrackRef.current = false;
+      const requestId = playRequestIdRef.current; // must still match when the stream arrives
       // Manual switch / hard transition: stop any fade and fully silence the other channel first.
       clearFadeTimer();
       isCrossfadingRef.current = false;
@@ -522,14 +571,14 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
           // only cache local file paths for 0ms repeat; streams are re-resolved (TTL) + local fallback
           if (!isHttpUrl(path)) resolvedRef.current.set(nextTrack.id, path);
         }
-        if (token !== loadToken.current) return;
+        if (token !== loadToken.current || requestId !== playRequestIdRef.current) return;
 
         audio.src = toAudioSrc(path);
         audio.volume = volumeRef.current;
         audio.currentTime = 0;
         const playPromise = safePlay(audio); // swallow `AbortError` / `pause()` vs `play()` races
         if (waveModeRef.current) { await withTimeout(playPromise, 5000); } else { await playPromise; } // wave mode: max 5s
-        if (token !== loadToken.current) {
+        if (token !== loadToken.current || requestId !== playRequestIdRef.current) {
           audio.pause();
           return;
         }
@@ -538,10 +587,10 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         setProgress(0);
         retryStreamRef.current.delete(nextTrack.id);
 
-        // Lookahead prefetch: next TWO tracks, 500 ms apart, after this one starts.
+        // Lookahead prefetch: warm the next track 600 ms after start.
         schedulePrefetch(token);
       } catch (error) {
-        if (token !== loadToken.current) return;
+        if (token !== loadToken.current || requestId !== playRequestIdRef.current) return;
         if (isAbortError(error)) { setLoading(false); return; } // `play()` interrupted by pause/load — harmless
         setLoading(false); setPlaying(false);
 
@@ -583,6 +632,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const playFrom = useCallback(
     (nextQueue: Track[], startIndex: number, shuffleStart = false) => {
       if (nextQueue.length === 0) return;
+      // New source click: stop the OLD playlist immediately (before any await),
+      // so a track from the previous playlist can never keep playing.
+      prepareNewPlayback();
       playHistoryRef.current = []; // a new source queue starts a fresh back-history
       // Keep the original order so Shuffle can be turned off later.
       originalQueueRef.current = nextQueue.slice();
@@ -617,7 +669,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         window.setTimeout(() => smartRestartRef.current(), 0);
       }
     },
-    [loadAndPlay, setIndex, setQueue],
+    [loadAndPlay, prepareNewPlayback, setIndex, setQueue],
   );
 
   const playTrack = useCallback(
@@ -687,8 +739,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     }
     let target = -1;
     if (entry) {
-      target = currentQueue.findIndex((t) => t.id === entry!.id);
-      if (target < 0) target = Math.max(0, Math.min(entry.index, currentQueue.length - 1));
+      // Prefer the exact recorded position (duplicate ids must not jump elsewhere);
+      // fall back to the first id match only if the queue was reordered.
+      const recorded = Math.max(0, Math.min(entry.index, currentQueue.length - 1));
+      target = currentQueue[recorded]?.id === entry.id ? recorded : currentQueue.findIndex((t) => t.id === entry.id);
+      if (target < 0) target = recorded;
     }
     if (target < 0) target = indexRef.current - 1;
     if (target < 0) target = currentQueue.length - 1; // no history: wrap, like any player
@@ -784,14 +839,27 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     setIndex(target); // no reload / no interruption
   }, [setIndex, setQueue]);
 
-  const applySmartQueue = useCallback((recs: Track[]) => {
-    const built = buildSmartQueue(smartOrderRef.current, trackRef.current, recs);
-    if (built.length === 0) return;
-    setQueue(built);
-    const currentId = trackRef.current?.id;
-    const at = currentId ? built.findIndex((t) => t.id === currentId) : -1;
-    setIndex(at >= 0 ? at : 0);
-  }, [setIndex, setQueue]);
+  /**
+   * Merge smart recommendations into the FAR tail only (> current + 8). Everything
+   * from the head through the current track plus the next 8 slots stays byte-identical,
+   * so «Назад → Вперёд» always replays exactly the same (smart) tracks.
+   */
+  const applySmartQueue = useCallback((recs: Track[], reorderTail?: Track[]) => {
+    const live = queueRef.current;
+    if (live.length === 0) return;
+    if (recs.length === 0 && !reorderTail) return; // never reshuffle the visible queue
+    const cur = indexRef.current;
+    const pinnedEnd = Math.min(live.length, Math.max(0, cur + 1) + SMART_PIN_AHEAD);
+    const head = live.slice(0, pinnedEnd);
+    const headIds = new Set(head.map((t) => t.id));
+    const tailPlaylist = (reorderTail ?? live.slice(pinnedEnd))
+      .filter((t) => !t.isSmartShuffle && !headIds.has(t.id));
+    if (tailPlaylist.length === 0 && recs.length === 0) return;
+    const tail = buildSmartQueue(tailPlaylist, tailPlaylist[0] ?? null, recs, head[head.length - 1] ?? null);
+    if (tail.length === 0) return;
+    setQueue([...head, ...tail]);
+    // `cur` is inside `head`, so the current index stays valid; playback never stops.
+  }, [setQueue]);
 
   // «Умное перемешивание» (Spotify-style): 3 трека плейлиста → 1 рекомендация.
   // Очередь переставляется МГНОВЕННО, рекомендации догружаются в фоне.
@@ -820,14 +888,14 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       if (generation !== smartGenRef.current || shuffleModeRef.current !== "smart") return;
       const ordered = weightedShuffle(source, taste.trackScore);
       smartOrderRef.current = ordered;
-      applySmartQueue([]);
+      applySmartQueue([], ordered); // taste order applies to the far tail only
 
       if (generation !== smartGenRef.current || shuffleModeRef.current !== "smart") return;
       const seeds = pickSmartSeeds(source, taste, SMART_SEED_MAX);
       const excluded = new Set<string>([...source.map(smartTrackKey), ...queueRef.current.map(smartTrackKey)]);
       const recs = await fetchSmartRecommendations({ playlist: source, seeds, taste, extraExcludedKeys: excluded });
       if (generation !== smartGenRef.current || shuffleModeRef.current !== "smart") return;
-      applySmartQueue(recs.slice(0, Math.max(1, Math.floor(SMART_WINDOW / 4))));
+      applySmartQueue(recs.slice(0, Math.max(1, Math.floor(SMART_WINDOW / 4))), smartOrderRef.current);
     })();
   }, [applySmartQueue, setIndex, setQueue]);
   smartRestartRef.current = enableSmartShuffle;
@@ -839,7 +907,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     const live = queueRef.current;
     const at = indexRef.current;
     if (at < 0) return;
-    const upcomingSource = live.slice(at + 1).filter((t) => !t.isSmartShuffle);
+    const pinnedEnd = Math.min(live.length, at + 1 + SMART_PIN_AHEAD);
+    const upcomingSource = live.slice(pinnedEnd).filter((t) => !t.isSmartShuffle);
     if (upcomingSource.length < 6) return;
     smartTopUpBusyRef.current = true;
     const generation = smartGenRef.current;
@@ -850,12 +919,15 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       const excluded = new Set<string>(queueRef.current.map(smartTrackKey));
       const recs = await fetchSmartRecommendations({ playlist: upcomingSource, seeds, taste, extraExcludedKeys: excluded });
       if (generation !== smartGenRef.current || shuffleModeRef.current !== "smart") return;
-      const currentQueue = queueRef.current;
+      // Re-read the queue: the user may have navigated while recommendations loaded.
+      const nowQueue = queueRef.current;
       const cur = indexRef.current;
-      const head = currentQueue.slice(0, cur + 1);
-      const source = currentQueue.slice(cur + 1).filter((t) => !t.isSmartShuffle);
+      const pinned = Math.min(nowQueue.length, Math.max(0, cur + 1) + SMART_PIN_AHEAD);
+      const head = nowQueue.slice(0, pinned);
+      const source = nowQueue.slice(pinned).filter((t) => !t.isSmartShuffle);
       if (source.length === 0) return;
       const batch = recs.slice(0, Math.max(1, Math.floor(SMART_WINDOW / 4)));
+      // New smart tracks land strictly beyond `current + 8`, never in the near window.
       const tail = buildSmartQueue(source, source[0], batch, head[head.length - 1] ?? null);
       if (tail.length > 0) setQueue([...head, ...tail]);
     } finally {
@@ -982,9 +1054,12 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         recordedListeningRef.current = t.id; const d = new Date();
         void api.recordListening({ artist:t.artist, title:t.title, trackId:t.id, month:`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}`, seconds:Math.max(30,Math.floor(cur)), wave:waveModeRef.current }).catch(()=>undefined);
       }
-      // trigger crossfade N seconds before end when enabled + next track available
+      // trigger crossfade N seconds before end when enabled + next track available.
+      // Never before the track has really started: `duration === 0` during load
+      // used to fire an instant fade and cascade 5–7 skips.
+      const started = Number.isFinite(active.duration) && active.duration > 10 && active.currentTime > 1.5 && !active.paused;
       const dur = active.duration || durationRef.current || 0; const remaining = dur > 0 ? dur - cur : Infinity;
-      if (crossfadeEnabledRef.current && !isCrossfadingRef.current && dur > crossfadeDurationRef.current * 2 && remaining > 0.05 && remaining <= crossfadeDurationRef.current && hasNextTrack()) {
+      if (started && crossfadeEnabledRef.current && !isCrossfadingRef.current && dur > crossfadeDurationRef.current * 2 && remaining > 0.05 && remaining <= crossfadeDurationRef.current && hasNextTrack()) {
         isCrossfadingRef.current = true; nextRef.current(crossfadeDurationRef.current); // `next` uses crossfade + matching fade
       }
     };
@@ -998,7 +1073,15 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     };
     const onPlay = (event?: Event) => { if (event?.target && event.target !== audioRef.current) return; setPlaying(true); };
     const onPause = (event?: Event) => { if (event?.target && event.target !== audioRef.current) return; setPlaying(false); };
-    const onEnded = (event?: Event) => { if (event?.target && event.target !== audioRef.current) return; if (isCrossfadingRef.current) return; endedRef.current(); };
+    const onEnded = (event?: Event) => {
+      if (event?.target && event.target !== audioRef.current) return;
+      if (isCrossfadingRef.current) return;
+      const el = audioRef.current;
+      // Ignore phantom `ended` from an empty/aborted source before real playback
+      // (the old 5–7-skip cascade in «Моя волна»).
+      if (!el || !(Number.isFinite(el.duration) && el.duration > 10 && el.currentTime > 1.5)) return;
+      endedRef.current();
+    };
     const onError = (event?: Event) => {
       const failed = (event?.target as HTMLAudioElement | null) ?? audio; if (!failed.src) return; if (event?.target && event.target !== audioRef.current) return;
       const mediaErr = failed.error;
@@ -1258,6 +1341,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       appendQueue,
       removeFromQueue,
       removeArtistAndReplace,
+      resetPlayback: prepareNewPlayback,
       addNextTracks,
       setWaveMode,
       setWaveMore,
@@ -1296,6 +1380,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       appendQueue,
       removeFromQueue,
       removeArtistAndReplace,
+      prepareNewPlayback,
       addNextTracks,
       setWaveMode,
       setWaveMore,

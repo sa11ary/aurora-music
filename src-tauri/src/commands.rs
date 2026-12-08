@@ -347,8 +347,13 @@ async fn resolve_spotify(
 ) -> Result<String, String> {
     let query = format!("{artist} - {title}");
     let cache_key = format!("{artist}::{title}");
-    // Source-verified music only. `yt-dlp` gets `ytsearch5`, strict duration/category/channel filters.
-    ytdlp::resolve_query_stream(state, &cache_key, &query, expected_duration_sec, generation).await
+    // Fast `ytsearch1` first (no `--print-json` rescoring); fall back to the
+    // robust `ytsearch5` picker. Source-verified music only. No re-prints.
+    match ytdlp::resolve_fast_query(state, &cache_key, &query, expected_duration_sec, generation).await {
+        Ok(v) => Ok(v),
+        Err(e) if e.starts_with("NEED_COOKIES") || e == "STALE_REQUEST" || e == "timeout" => Err(e),
+        Err(_) => ytdlp::resolve_query_stream(state, &cache_key, &query, expected_duration_sec, generation).await,
+    }
 }
 
 #[tauri::command]

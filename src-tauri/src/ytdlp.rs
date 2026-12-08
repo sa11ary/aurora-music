@@ -741,6 +741,75 @@ pub async fn resolve_query_stream(
     Err(if last_err.is_empty() { format!("Не найдено музыкальное аудио на YouTube: {query}") } else { friendly_error(&last_err) })
 }
 
+/// Fast `ytsearch1` resolution for tracks WITHOUT a YouTube id (Smart Shuffle /
+/// «Моя волна» `spotify::artist::title`, Deezer / Apple picks): one print call,
+/// no `--print-json` rescoring round-trip. Stores `video_id` + stream URL in
+/// `stream_cache`, serves audio through `audio_proxy` with `Range`/`206`.
+pub async fn resolve_fast_query(
+    state: &AppState,
+    cache_key: &str,
+    query: &str,
+    expected_duration_sec: Option<u32>,
+    generation: Option<u64>,
+) -> Result<String, String> {
+    let nkey = normalize_query(query); let akey = normalize_query(cache_key);
+    note_generation(generation.unwrap_or(0));
+    if is_stale_generation(generation) { return Err("STALE_REQUEST".into()); }
+    let _binary = ensure_binary(state, None).await.ok_or("YTDLP_MISSING")?;
+
+    // Warm caches first (id already known / stream already extracted).
+    if let Some(vid) = find_search(state, cache_key, query) {
+        if let Some(p) = find_cached_audio(state, &vid) { return Ok(p); }
+        if let Some(url) = stream_cache_get(state, &vid) { spawn_local_download(state, &vid); return Ok(crate::audio_proxy::proxied_or_direct(&url)); }
+    }
+
+    let base_query = query.trim().trim_end_matches("official audio").trim();
+    let search_arg = format!("ytsearch1:{base_query} official audio");
+
+    let mut cmd = ytdlp_command(); apply_fast_flags(&mut cmd); apply_cookies(&mut cmd, state);
+    let output = match tokio::time::timeout(Duration::from_secs(12), cmd
+        .arg(&search_arg)
+        .arg("--skip-download")
+        .arg("--print").arg("%(id)s\t%(duration)s\t%(url)s")
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true)
+        .output()).await { Ok(Ok(o)) => o, Ok(Err(e)) => return Err(e.to_string()), Err(_) => return Err("timeout".into()) };
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        if is_auth_error(&stderr) { return Err("NEED_COOKIES: YouTube требует вход для этого трека.".into()); }
+        return Err(friendly_error(&stderr));
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut chosen: Option<(String, String)> = None; // (video_id, stream_url)
+    for line in stdout.lines() {
+        let trimmed = line.trim(); if trimmed.is_empty() { continue; }
+        let mut parts = trimmed.splitn(3, '\t');
+        let id = parts.next().unwrap_or_default().trim().to_string();
+        let dur_raw = parts.next().unwrap_or_default().trim();
+        let url = parts.next().unwrap_or_default().trim().to_string();
+        let Ok(dur_f) = dur_raw.parse::<f64>() else { continue; };
+        if !dur_f.is_finite() { continue; }
+        let duration = dur_f.round() as i64;
+        if id.is_empty() || validate_id(&id).is_err() || url.is_empty() { continue; }
+        if duration < MIN_MUSIC_SECONDS || duration > MAX_MUSIC_SECONDS { continue; }
+        if let Some(expected_duration) = expected_duration_sec.filter(|d| *d > 0).map(|d| d as i64) {
+            if (duration - expected_duration).abs() > DURATION_TOLERANCE_SECONDS { continue; }
+        }
+        chosen = Some((id, url)); break;
+    }
+
+    let Some((video_id, stream)) = chosen else {
+        return Err(format!("Не найдено музыкальное аудио на YouTube: {query}"));
+    };
+    if is_stale_generation(generation) { return Err("STALE_REQUEST".into()); }
+    let mut search = read_search_cache(state); search.insert(nkey.clone(), video_id.clone()); search.insert(akey.clone(), video_id.clone()); write_search_cache(state, &search);
+    let legacy_path = app_data_of(state).join("spotify_to_youtube.json");
+    if let Ok(raw)=std::fs::read_to_string(&legacy_path) { if let Ok(mut legacy)=serde_json::from_str::<std::collections::HashMap<String,String>>(&raw){ legacy.insert(cache_key.to_string(),video_id.clone()); if let Ok(j)=serde_json::to_string(&legacy){let _=std::fs::write(legacy_path,j);} } }
+    stream_cache_put(state, &video_id, &stream); spawn_local_download(state, &video_id);
+    Ok(crate::audio_proxy::proxied_or_direct(&stream))
+}
+
 fn find_search(state: &AppState, cache_key: &str, query: &str) -> Option<String> {
     let search = read_search_cache(state); let nkey = normalize_query(query); let akey = normalize_query(cache_key);
     if let Some(hit)=search.get(&nkey){ if !hit.is_empty(){return Some(hit.clone());} }

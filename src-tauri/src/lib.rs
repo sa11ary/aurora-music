@@ -243,6 +243,7 @@ pub fn run() {
             commands::remove_from_playlist,
             commands::find_youtube_video_id,
             wave_engine::wave_generate,
+            wave_engine::wave_local_seed,
             wave_engine::wave_record,
             wave_engine::wave_profile,
             wave_engine::wave_reset,

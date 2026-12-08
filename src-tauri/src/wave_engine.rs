@@ -1903,6 +1903,20 @@ fn local_fallback_tracks(state: &AppState, want: usize, skip: &HashSet<String>) 
     out
 }
 
+/// Instant, network-free seed for «Моя волна»: cached-library tracks so playback
+/// can start in well under a second while the full recommendation request runs
+/// in the background and is appended to the tail.
+#[tauri::command]
+pub fn wave_local_seed(
+    state: State<'_, AppState>,
+    count: Option<usize>,
+    exclude: Option<Vec<String>>,
+) -> Vec<Track> {
+    let want = count.unwrap_or(8).clamp(3, 20);
+    let skip: HashSet<String> = exclude.unwrap_or_default().into_iter().collect();
+    local_fallback_tracks(&state, want, &skip)
+}
+
 #[tauri::command]
 pub async fn wave_generate(
     state: State<'_, AppState>,

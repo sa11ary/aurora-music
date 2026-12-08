@@ -77,6 +77,9 @@ export const api = {
   // «Моя волна» — бесплатный движок рекомендаций (без YouTube API квоты)
   waveGenerate: (filters: WaveFilters, seed: WaveSeed | null, count: number, exclude: string[]) =>
     invoke<Track[]>("wave_generate", { filters, seed, count, exclude }),
+  /** Network-free first tracks from the cached library for a sub-second wave start. */
+  waveLocalSeed: (count: number, exclude: string[]) =>
+    invoke<Track[]>("wave_local_seed", { count, exclude }),
   waveRecord: (artist: string, title: string, kind: "like" | "dislike" | "play" | "skip", trackId?: string) =>
     invoke<void>("wave_record", { artist, title, kind, trackId }),
   waveProfile: () => invoke<WaveProfile>("wave_profile"),

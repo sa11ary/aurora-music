@@ -154,6 +154,9 @@ export function WaveProvider({ children }: { children: ReactNode }) {
     setLoadingMore(false); loadingMoreRef.current = false;
     player.setWaveMode(true);
     player.clearUpNext(); // clear old preloaded queue + prefetch buffer immediately
+    // Hard-stop the previous playlist BEFORE any await: its channels are wiped so
+    // an old track can never keep playing while the new wave is resolving.
+    player.resetPlayback();
     lastRecordedRef.current = null;
     // Failsafe: the wave UI must never show «Перестраиваем волну...» forever,
     // even if the backend/owner of the promise wedges.
@@ -163,13 +166,58 @@ export function WaveProvider({ children }: { children: ReactNode }) {
       loadingMoreRef.current = false;
       setLoadingMore(false);
     }, 6500);
+
+    const known = new Set<string>((Array.isArray(player.queue) ? player.queue : []).map(trackKey));
+    const generate = () => api
+      .waveGenerate(filtersRef.current, s, 24, [...known])
+      .catch(() => [] as Track[]);
+
+    // 1) Instant start (well under 1 s): first tracks from the cached library,
+    //    no network wait. The full recommendation batch is appended in background.
+    let startedFromCache = false;
+    try {
+      const local = await api.waveLocalSeed(12, [...known]);
+      if (!runningRef.current) return;
+      const list = (Array.isArray(local) ? local : []).filter((t) => t?.artist && t?.title);
+      if (list.length > 0) {
+        list.forEach((t) => known.add(trackKey(t)));
+        player.playFrom(list, 0);
+        startedFromCache = true;
+        adjustingRef.current = false; setAdjusting(false);
+      }
+    } catch { /* no cache yet — fall through to the network request */ }
+
+    if (startedFromCache) {
+      // 2a) Already playing: only APPEND fresh tracks to the tail, never replace
+      //     the current queue[0] and never call playTrack again from an effect.
+      void generate().then((more) => {
+        if (!runningRef.current) return;
+        const fresh = (Array.isArray(more) ? more : []).filter((t) => t?.artist && t?.title && !known.has(trackKey(t)));
+        fresh.forEach((t) => known.add(trackKey(t)));
+        if (fresh.length > 0) player.appendQueue(fresh);
+        window.clearTimeout(failsafe);
+        adjustingRef.current = false; setAdjusting(false);
+        if (runningRef.current && fresh.length < 10) window.setTimeout(() => { void ensureMoreRef.current(); }, 0);
+      });
+      return;
+    }
+
+    // 2b) No cache: race the first responder with a 2.5 s deadline, then keep
+    //     waiting for the same request instead of firing a flood of retries.
     let thin = false;
     try {
-      const tracks = await api.waveGenerate(filtersRef.current, s, 24, []);
+      const request = generate();
+      const first = await Promise.race([
+        request,
+        new Promise<Track[]>((resolve) => { window.setTimeout(() => resolve([]), 2500); }),
+      ]);
       if (!runningRef.current) return;
-      const list = Array.isArray(tracks) ? tracks : [];
+      let list = Array.isArray(first) ? first : [];
+      if (list.length === 0) {
+        list = await request; // deadline passed; the same in-flight request finishes
+        if (!runningRef.current) return;
+      }
       thin = list.length < 10;
-      // Play the first ready track immediately; the rest is already queued.
       if (list.length > 0) player.playFrom(list, 0);
     } catch { /* silently skip in Моя волна; no `Не найдено на YouTube` / `Не удалось получить аудио` */ }
     finally {
