@@ -924,9 +924,10 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       const built = buildSmartQueue(orderedSource, currentPlaylist, [], playedPrefix[playedPrefix.length - 1] ?? null);
       instant = [...playedPrefix, ...built];
     } else if (currentSmart) {
-      // Re-press while on a Smart pick: keep it audible; re-shuffle what is left.
-      const preservedCur = rawCur >= 0 ? rawCur + 1 : 0;
-      instant = [...live.slice(0, preservedCur), ...orderedRemaining];
+      // Re-press while on a Smart pick: keep it audible; replace ONLY upcoming,
+      // re-shuffle all remaining playlist tracks, and generate a FRESH rec pool.
+      const preservedPrefix = rawCur > 0 ? live.slice(0, rawCur) : [];
+      instant = [...preservedPrefix, currentSmart, ...orderedRemaining]; // recs injected when ready; no old recs retained
     } else {
       instant = orderedRemaining; // empty queue + no current track: will be started by caller
     }
@@ -959,6 +960,18 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         setQueue(nextQueue);
         const idx = currentId ? nextQueue.findIndex((t) => t.id === currentId) : -1;
         setIndex(idx >= 0 ? idx : playedPrefix.length);
+      } else if (currentSmart) {
+        // Rebuild only what's ahead of the currently heard Smart pick. What was
+        // already played stays pinned; every upcoming Smart slot is replaced.
+        const preservedPrefix = rawCur > 0 ? live.slice(0, rawCur) : [];
+        const sourceForTail = orderedRemaining;
+        const rebuiltTail = sourceForTail.length > 0
+          ? buildSmartQueue(sourceForTail, sourceForTail[0], batch, currentSmart)
+          : []; // no playlist left: don't invent smart-smart adjacency
+        const nextQueue = [...preservedPrefix, currentSmart, ...rebuiltTail];
+        setQueue(nextQueue);
+        const idx = nextQueue.findIndex((t) => t.id === currentSmart.id);
+        setIndex(idx >= 0 ? idx : preservedPrefix.length);
       } else {
         applySmartQueue(batch);
       }
