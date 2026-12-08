@@ -22,7 +22,7 @@ import {
   loadSmartTaste,
   pickSmartSeeds,
   smartTrackKey,
-  weightedShuffle,
+  fisherYatesShuffle,
 } from "../lib/smartShuffle";
 import { useEqualizer } from "../lib/useEqualizer";
 import { useToast } from "./ToastContext";
@@ -146,6 +146,10 @@ interface PlayerContextValue {
   setWaveMode: (on: boolean) => void;
   /** Remove current + remaining tracks by artist; insert replacements at current position and advance. */
   removeArtistAndReplace: (artist: string, replacements: Track[]) => void;
+  /** Drop every unplayed track but keep what's currently sounding; no audio reload. */
+  clearQueueAfterCurrent: () => void;
+  /** Replace only the unplayed tail; currently sounding track/audio are untouched. */
+  replaceRemainingQueue: (tracks: Track[]) => void;
   /** Hard-stop both hidden channels before a brand-new source (playlist / «Моя волна»). */
   resetPlayback: () => void;
   /** Insert recommendations at the front of immediate up-next; returns count inserted. */
@@ -640,7 +644,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       originalQueueRef.current = nextQueue.slice();
       let working = nextQueue.slice();
       let target = Math.max(0, Math.min(startIndex, working.length - 1));
-      const shuffle = shuffleStart || shuffleRef.current;
+      // Smart Shuffle applies its own full Fisher–Yates rebuild in `smartRestart`.
+      const shuffle = (shuffleStart || shuffleRef.current) && shuffleModeRef.current !== "smart";
       if (shuffleStart) {
         setShuffleState(true);
         shuffleRef.current = true;
@@ -861,41 +866,102 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     // `cur` is inside `head`, so the current index stays valid; playback never stops.
   }, [setQueue]);
 
-  // «Умное перемешивание» (Spotify-style): 3 трека плейлиста → 1 рекомендация.
-  // Очередь переставляется МГНОВЕННО, рекомендации догружаются в фоне.
+  // «Умное перемешивание»: a NEW Fisher–Yates order on every activation,
+  // re-press and playlist start. Current + remaining tracks are shuffled; already
+  // played prefix stays in place. 3 random playlist tracks -> 1 random smart pick.
   const enableSmartShuffle = useCallback(() => {
-    const originalAll = (originalQueueRef.current.length > 0 ? originalQueueRef.current : queueRef.current).slice();
-    const source = originalAll.filter((t) => !t.isSmartShuffle);
-    if (source.length === 0) return;
-    originalQueueRef.current = source;
+    const live = queueRef.current.slice();
+    const currentlyPlaying = trackRef.current;
+    const currentId = currentlyPlaying?.id ?? null;
 
-    const currentId = trackRef.current?.id;
-    const current = (currentId ? source.find((t) => t.id === currentId) : undefined) ?? trackRef.current ?? source[0];
+    const rawCur = currentId ? live.findIndex((t) => t.id === currentId) : -1;
+    const currentFromLive = rawCur >= 0 ? live[rawCur] : undefined;
+    const currentPlaylist =
+      currentFromLive && !currentFromLive.isSmartShuffle
+        ? currentFromLive
+        : currentlyPlaying && !currentlyPlaying.isSmartShuffle ? currentlyPlaying : null;
+    const currentSmart = currentlyPlaying?.isSmartShuffle ? currentlyPlaying : null;
+
+    const savedSource = (originalQueueRef.current.length > 0 ? originalQueueRef.current : live)
+      .filter((t) => !t.isSmartShuffle);
+    const livePlaylist = live.filter((t) => !t.isSmartShuffle);
+
+    let sourceCatalog: Track[] = [];
+    let orderedRemaining: Track[] = [];
+    let playedPrefix: Track[] = [];
+
+    if (currentPlaylist) {
+      playedPrefix = rawCur > 0 ? live.slice(0, rawCur) : []; // preserve everything already heard
+      const remainingPool = rawCur >= 0
+        ? live.slice(rawCur + 1).filter((t) => !t.isSmartShuffle)
+        : livePlaylist.filter((t) => t.id !== currentPlaylist.id);
+      orderedRemaining = fisherYatesShuffle(remainingPool);
+      sourceCatalog = [currentPlaylist, ...remainingPool].filter((t) => !t.isSmartShuffle);
+    } else if (currentSmart) {
+      orderedRemaining = fisherYatesShuffle(
+        rawCur >= 0 ? live.slice(rawCur + 1).filter((t) => !t.isSmartShuffle) : livePlaylist,
+      );
+      sourceCatalog = savedSource.length > 0 ? savedSource : livePlaylist;
+    } else {
+      orderedRemaining = fisherYatesShuffle(livePlaylist);
+      sourceCatalog = livePlaylist;
+    }
+
+    const orderedSource = currentPlaylist
+      ? [currentPlaylist, ...orderedRemaining]
+      : orderedRemaining;
+    const source = sourceCatalog.length > 0 ? sourceCatalog : savedSource;
+    if (source.length === 0 && !currentSmart) return;
+    originalQueueRef.current = source.filter((t) => !t.isSmartShuffle).slice();
+
     const generation = ++smartGenRef.current;
     smartTopUpBusyRef.current = false;
     smartTopUpAtRef.current = 24;
-    smartOrderRef.current = source;
+    smartOrderRef.current = fisherYatesShuffle(source); // no reuse of an older random order
 
-    // 1) Instant: adjacency-aware playlist order, current track stays first.
-    const instant = buildSmartQueue(source, current, []);
+    let instant: Track[];
+    if (currentPlaylist) {
+      const built = buildSmartQueue(orderedSource, currentPlaylist, [], playedPrefix[playedPrefix.length - 1] ?? null);
+      instant = [...playedPrefix, ...built];
+    } else if (currentSmart) {
+      // Re-press while on a Smart pick: keep it audible; re-shuffle what is left.
+      const preservedCur = rawCur >= 0 ? rawCur + 1 : 0;
+      instant = [...live.slice(0, preservedCur), ...orderedRemaining];
+    } else {
+      instant = orderedRemaining; // empty queue + no current track: will be started by caller
+    }
+
+    const outputCur = currentlyPlaying
+      ? instant.findIndex((t) => t.id === currentlyPlaying.id)
+      : playedPrefix.length;
     setQueue(instant);
-    const at = instant.findIndex((t) => t.id === current?.id);
-    setIndex(at >= 0 ? at : 0);
+    setIndex(outputCur >= 0 ? outputCur : 0);
 
-    // 2) Background: taste-weighted order, then a batch of recommendations.
+    // Background: randomly chosen 6–8 artists, freshly fetched 2–3 tracks per
+    // artist, Fisher–Yates rec pool, strictly inserted 3 playlist -> 1 smart.
     void (async () => {
       const taste = await loadSmartTaste();
       if (generation !== smartGenRef.current || shuffleModeRef.current !== "smart") return;
-      const ordered = weightedShuffle(source, taste.trackScore);
-      smartOrderRef.current = ordered;
-      applySmartQueue([], ordered); // taste order applies to the far tail only
-
-      if (generation !== smartGenRef.current || shuffleModeRef.current !== "smart") return;
       const seeds = pickSmartSeeds(source, taste, SMART_SEED_MAX);
-      const excluded = new Set<string>([...source.map(smartTrackKey), ...queueRef.current.map(smartTrackKey)]);
+      const excluded = new Set<string>([
+        ...source.map(smartTrackKey),
+        ...queueRef.current.map(smartTrackKey),
+      ]);
       const recs = await fetchSmartRecommendations({ playlist: source, seeds, taste, extraExcludedKeys: excluded });
       if (generation !== smartGenRef.current || shuffleModeRef.current !== "smart") return;
-      applySmartQueue(recs.slice(0, Math.max(1, Math.floor(SMART_WINDOW / 4))), smartOrderRef.current);
+      const batch = recs.slice(0, Math.max(1, Math.floor(SMART_WINDOW / 4)));
+
+      if (currentPlaylist) {
+        // Rebuild the currently playing + remaining source in-place; preserve
+        // anything already heard before current. Current audio itself is untouched.
+        const rebuilt = buildSmartQueue(orderedSource, currentPlaylist, batch, playedPrefix[playedPrefix.length - 1] ?? null);
+        const nextQueue = [...playedPrefix, ...rebuilt];
+        setQueue(nextQueue);
+        const idx = currentId ? nextQueue.findIndex((t) => t.id === currentId) : -1;
+        setIndex(idx >= 0 ? idx : playedPrefix.length);
+      } else {
+        applySmartQueue(batch);
+      }
     })();
   }, [applySmartQueue, setIndex, setQueue]);
   smartRestartRef.current = enableSmartShuffle;
@@ -943,7 +1009,12 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   };
 
   const setShuffleMode = useCallback((mode: ShuffleMode) => {
-    const prev=shuffleModeRef.current; if(prev===mode) return;
+    const prev=shuffleModeRef.current;
+    // Re-pressing Smart Shuffle is a fresh randomization, not a no-op.
+    if (prev === mode) {
+      if (mode === "smart") void enableSmartShuffle();
+      return;
+    }
     shuffleModeRef.current=mode; localStorage.setItem("aurora.shuffleMode",mode); localStorage.setItem("aurora.shuffle",mode==="off"?"0":"1"); shuffleRef.current=mode!=="off"; setShuffleModeState(mode); setShuffleState(mode!=="off");
     if (mode !== "smart") {
       // Invalidate in-flight recommendation batches and drop smart tracks now.
@@ -1223,6 +1294,34 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     load(); window.addEventListener("aurora:crossfade-changed", load); return () => window.removeEventListener("aurora:crossfade-changed", load);
   }, []);
 
+  const clearQueueAfterCurrent = useCallback(() => {
+    const cur = indexRef.current;
+    const current = queueRef.current[cur] ?? trackRef.current;
+    if (!current) {
+      setQueue([]); setIndex(-1); originalQueueRef.current = []; return;
+    }
+    // No `prepareNewPlayback()`: filter restarts clear tail, not currently heard audio.
+    setQueue([current]); setIndex(0); originalQueueRef.current = [current];
+  }, [setIndex, setQueue]);
+
+  const replaceRemainingQueue = useCallback((tracks: Track[]) => {
+    const incoming = Array.isArray(tracks) ? tracks.filter((t) => t?.artist && t?.title) : [];
+    const cur = indexRef.current;
+    const current = queueRef.current[cur] ?? trackRef.current;
+    const seen = new Set<string>();
+    if (current) seen.add(trackKey(current));
+    const fresh: Track[] = [];
+    for (const t of incoming) {
+      const k = trackKey(t); if (seen.has(k)) continue; seen.add(k); fresh.push(t);
+    }
+    // Preserve currently playing + anything already heard; replace ONLY upcoming.
+    const playedPrefix = cur > 0 ? queueRef.current.slice(0, cur).filter((t) => !t.isSmartShuffle) : [];
+    const preservedCurrent = current ? [current] : [];
+    const nextQueue = [...playedPrefix, ...preservedCurrent, ...fresh];
+    setQueue(nextQueue); setIndex(playedPrefix.length); // currently sounding track stays at its new head offset
+    originalQueueRef.current = [...playedPrefix, ...preservedCurrent, ...fresh].filter((t) => !t.isSmartShuffle);
+  }, [setIndex, setQueue]);
+
   const appendQueue = useCallback((tracks: Track[]) => {
     if (tracks.length === 0) return;
     const q = [...queueRef.current, ...tracks];
@@ -1341,6 +1440,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       appendQueue,
       removeFromQueue,
       removeArtistAndReplace,
+      clearQueueAfterCurrent,
+      replaceRemainingQueue,
       resetPlayback: prepareNewPlayback,
       addNextTracks,
       setWaveMode,
@@ -1380,6 +1481,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       appendQueue,
       removeFromQueue,
       removeArtistAndReplace,
+      clearQueueAfterCurrent,
+      replaceRemainingQueue,
       prepareNewPlayback,
       addNextTracks,
       setWaveMode,

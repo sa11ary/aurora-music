@@ -18,15 +18,17 @@ function WaveArtists({ track }: { track: Track }) {
   return <MetaArtistLinks artist={track.artist} title={track.title} />;
 }
 
-function Chip({ active, onClick, children }: { active: boolean; onClick: () => void; children: React.ReactNode }) {
+function Chip({ active, onClick, children, disabled = false }: { active: boolean; onClick: () => void; children: React.ReactNode; disabled?: boolean }) {
   return (
     <motion.button
       type="button"
       onClick={onClick}
-      whileTap={{ scale: 0.95 }}
+      disabled={disabled}
+      whileTap={disabled ? undefined : { scale: 0.95 }}
       className={
         "rounded-full border px-3 py-1.5 text-[12px] font-medium transition-colors " +
-        (active ? "border-white/25 bg-white/[0.14] text-white" : "border-white/10 bg-white/[0.04] text-white/55 hover:bg-white/[0.08] hover:text-white/85")
+        (active ? "border-white/25 bg-white/[0.14] text-white" : "border-white/10 bg-white/[0.04] text-white/55 hover:bg-white/[0.08] hover:text-white/85") +
+        (disabled ? " disabled:cursor-wait disabled:opacity-55" : "")
       }
     >
       {children}
@@ -57,7 +59,8 @@ export function MyWaveView() {
   };
 
   const applyFilter = (next: Parameters<typeof wave.setFilters>[0]) => {
-    wave.setFilters(next);
+    if (wave.adjusting) return; // no double-clicks while rebuilding
+    wave.setFilters(next);      // active chip highlights immediately
     if (wave.running) void wave.shake();
   };
 
@@ -120,21 +123,21 @@ export function MyWaveView() {
           <div className="flex items-center justify-between">
             <span className="text-[13px] font-semibold text-white/85">Настройки Моей волны</span>
             {wave.hasActiveFilters && (
-              <motion.button type="button" onClick={wave.resetFilters} whileTap={{ scale: 0.95 }} className="rounded-full border border-white/15 bg-white/[0.05] px-2.5 py-1 text-[11px] text-white/70 hover:bg-white/[0.1] hover:text-white">Сбросить</motion.button>
+              <motion.button type="button" disabled={wave.adjusting} onClick={() => { if (!wave.adjusting) wave.resetFilters(); }} whileTap={wave.adjusting ? undefined : { scale: 0.95 }} className="rounded-full border border-white/15 bg-white/[0.05] px-2.5 py-1 text-[11px] text-white/70 hover:bg-white/[0.1] hover:text-white disabled:cursor-wait disabled:opacity-55">Сбросить</motion.button>
             )}
           </div>
 
           <Group title="По характеру">
-            {CHARACTERS.map((c) => <Chip key={c} active={wave.filters.character === c} onClick={() => applyFilter({ character: c })}>{c}</Chip>)}
+            {CHARACTERS.map((c) => <Chip key={c} disabled={wave.adjusting} active={wave.filters.character === c} onClick={() => applyFilter({ character: c })}>{c}</Chip>)}
           </Group>
           <Group title="Под настроение">
-            {MOODS.map((m) => <Chip key={m} active={wave.filters.mood === m} onClick={() => applyFilter({ mood: wave.filters.mood === m ? "" : m })}>{m}</Chip>)}
+            {MOODS.map((m) => <Chip key={m} disabled={wave.adjusting} active={wave.filters.mood === m} onClick={() => applyFilter({ mood: wave.filters.mood === m ? "" : m })}>{m}</Chip>)}
           </Group>
           <Group title="Под занятие">
-            {ACTIVITIES.map((a) => <Chip key={a} active={wave.filters.activity === a} onClick={() => applyFilter({ activity: wave.filters.activity === a ? "" : a })}>{a}</Chip>)}
+            {ACTIVITIES.map((a) => <Chip key={a} disabled={wave.adjusting} active={wave.filters.activity === a} onClick={() => applyFilter({ activity: wave.filters.activity === a ? "" : a })}>{a}</Chip>)}
           </Group>
           <Group title="По языку">
-            {LANGUAGES.map((l) => <Chip key={l} active={wave.filters.language === l} onClick={() => applyFilter({ language: l })}>{l}</Chip>)}
+            {LANGUAGES.map((l) => <Chip key={l} disabled={wave.adjusting} active={wave.filters.language === l} onClick={() => applyFilter({ language: l })}>{l}</Chip>)}
           </Group>
 
           <p className="mt-3 text-[10.5px] leading-relaxed text-white/30">

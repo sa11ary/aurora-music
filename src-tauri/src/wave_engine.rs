@@ -21,9 +21,12 @@ use crate::state::AppState;
 
 pub const DEEZER_API: &str = "https://api.deezer.com";
 pub const ITUNES_API: &str = "https://itunes.apple.com";
+/// Bump whenever source filtering / scoring changes; stale `wave_cache.json` rebuilds.
+const WAVE_CACHE_VERSION: u32 = 3;
+const WAVE_CACHE_TTL_SECS: i64 = 600;
 /// Hard per-request timeout: «Моя волна» must never spin forever on a slow API.
 const WAVE_NET_TIMEOUT: Duration = Duration::from_secs(4);
-const MAX_WAVE_HISTORY: usize = 200;
+const MAX_WAVE_HISTORY: usize = 300;
 /// Deezer `rank` ниже этого порога — «фоновый мусор», не берём.
 const MIN_POPULARITY_RANK: i64 = 40_000;
 
@@ -96,6 +99,74 @@ pub struct WaveProfile {
 #[serde(rename_all = "camelCase", default)]
 struct WaveHistory {
     tracks: Vec<WaveTrackRef>,
+}
+
+// ---- Disk cache: version + filter key, music-only output ------------------
+
+#[derive(Serialize, Deserialize, Default)]
+struct WaveCacheFile {
+    version: u32,
+    entries: HashMap<String, WaveCacheEntry>,
+}
+
+#[derive(Serialize, Deserialize, Default, Clone)]
+struct WaveCacheEntry {
+    key: String,
+    saved_at: i64,
+    tracks: Vec<Track>,
+}
+
+fn wave_cache_path(state: &AppState) -> std::path::PathBuf {
+    state.auth_path.with_file_name("wave_cache.json")
+}
+
+fn read_wave_cache(state: &AppState) -> WaveCacheFile {
+    let mut cache: WaveCacheFile = fs::read_to_string(wave_cache_path(state))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    if cache.version != WAVE_CACHE_VERSION { return WaveCacheFile { version: WAVE_CACHE_VERSION, entries: HashMap::new() }; }
+    cache.entries.retain(|_, e| !e.tracks.is_empty());
+    cache
+}
+
+fn write_wave_cache(state: &AppState, cache: &WaveCacheFile) {
+    let path = wave_cache_path(state);
+    if let Some(parent) = path.parent() { let _ = fs::create_dir_all(parent); }
+    if let Ok(json) = serde_json::to_string(cache) { let _ = fs::write(path, json); }
+}
+
+fn wave_cache_key(filters: &WaveFilters, seed: Option<&WaveSeed>) -> String {
+    let filters_json = serde_json::to_string(filters).unwrap_or_default();
+    let seed_json = serde_json::to_string(&seed).unwrap_or_default();
+    format!("v{WAVE_CACHE_VERSION}::music-only::{filters_json}::{seed_json}")
+}
+
+fn cached_wave_tracks(mut tracks: Vec<Track>, language_filter: &str, excluded: &HashSet<String>) -> Vec<Track> {
+    tracks.retain(|t| {
+        if t.artist.trim().is_empty() || t.title.trim().is_empty() { return false; }
+        if !music_duration_ok(t.duration) { return false; }
+        if !wave_text_ok(&t.artist, &t.title) { return false; }
+        if is_blacklisted_candidate(&t.artist, &t.title, language_filter) { return false; }
+        let key = norm_key(&t.artist, &t.title);
+        !excluded.contains(&key)
+    });
+    tracks
+}
+
+fn save_wave_cache(state: &AppState, key: String, tracks: Vec<Track>, language_filter: &str) {
+    let mut cache = read_wave_cache(state);
+    cache.version = WAVE_CACHE_VERSION;
+    let cleaned = cached_wave_tracks(tracks, language_filter, &HashSet::new());
+    cache.entries.insert(key.clone(), WaveCacheEntry { key, saved_at: crate::state::now_unix(), tracks: cleaned });
+    // Keep a small filter-keyed cache; stale/invalid entries never survive.
+    if cache.entries.len() > 32 {
+        let mut entries: Vec<_> = cache.entries.into_iter().collect();
+        entries.sort_by(|a, b| b.1.saved_at.cmp(&a.1.saved_at));
+        entries.truncate(32);
+        cache.entries = entries.into_iter().collect();
+    }
+    write_wave_cache(state, &cache);
 }
 
 fn history_path(state: &AppState) -> std::path::PathBuf {
@@ -171,6 +242,8 @@ struct Candidate {
     cover: String,
     duration: u32,
     bpm: f32,
+    /// Deezer `gain` (loudness metadata) when `/track/{id}` is available.
+    gain: f32,
     genre: String,
     rank: i64,
     source: String, // deezer | itunes | spotify | history
@@ -186,6 +259,7 @@ impl Candidate {
 /// Hard junk / karaoke / tribute / slowed / live filter applied BEFORE YouTube search.
 pub const BLACKLISTED_WORDS: &[&str] = &[
     "karaoke",
+    "кавер",
     "charttraxx",
     "prosource",
     "in the style of",
@@ -792,6 +866,7 @@ fn parse_deezer_track(t: &Value) -> Option<Candidate> {
             .to_string(),
         duration: t["duration"].as_u64().unwrap_or(0) as u32,
         bpm: t["bpm"].as_f64().unwrap_or(0.0) as f32,
+        gain: t["gain"].as_f64().unwrap_or(0.0) as f32,
         genre: t["genre"]["name"].as_str().unwrap_or_default().to_string(),
         rank: t["rank"].as_i64().unwrap_or(0),
         source: "deezer".into(),
@@ -916,7 +991,7 @@ async fn gather_favorite_top(
     if artists.is_empty() {
         return;
     }
-    let futures = artists.iter().take(8).cloned().map(|artist: String| {
+    let futures = artists.iter().take(10).cloned().map(|artist: String| {
         let client = client.clone();
         let country = country.to_string();
         async move {
@@ -1030,6 +1105,7 @@ async fn known_library_candidates(
             cover: t.cover.clone(),
             duration: t.duration,
             bpm: 0.0,
+                gain: 0.0,
             genre: String::new(),
             rank: 550_000,
             source: "history".into(),
@@ -1045,11 +1121,26 @@ async fn deezer_chart(client: &reqwest::Client, out: &mut Vec<Candidate>) {
     }
 }
 
-async fn deezer_track_bpm(client: &reqwest::Client, id: i64) -> f32 {
-    match deezer_get(client, &format!("{DEEZER_API}/track/{id}")).await {
-        Some(j) => j["bpm"].as_f64().unwrap_or(0.0) as f32,
-        None => 0.0,
+async fn deezer_track_details(client: &reqwest::Client, id: i64) -> (f32, f32, String) {
+    let Some(j) = deezer_get(client, &format!("{DEEZER_API}/track/{id}")).await else { return (0.0, 0.0, String::new()); };
+    let bpm = j["bpm"].as_f64().unwrap_or(0.0) as f32;
+    let gain = j["gain"].as_f64().unwrap_or(0.0) as f32;
+    let mut genre = j["genre"].as_str().unwrap_or_default().trim().to_string();
+    if genre.is_empty() {
+        if let Some(album_id) = j["album"]["id"].as_i64() {
+            if let Some(aj) = deezer_get(client, &format!("{DEEZER_API}/album/{album_id}")).await {
+                genre = aj["genres"]["data"][0]["name"].as_str().unwrap_or_default().trim().to_string();
+            }
+        }
     }
+    if genre.is_empty() {
+        if let Some(artist_id) = j["artist"]["id"].as_i64() {
+            if let Some(aj) = deezer_get(client, &format!("{DEEZER_API}/artist/{artist_id}")).await {
+                genre = aj["genre"].as_str().unwrap_or_default().trim().to_string();
+            }
+        }
+    }
+    (bpm, gain, genre)
 }
 
 // ---- Apple iTunes Search (free, no key) ---------------------------------
@@ -1089,6 +1180,7 @@ fn parse_itunes_results(json: &Value) -> Vec<Candidate> {
             cover,
             duration: (t["trackTimeMillis"].as_u64().unwrap_or(0) / 1000) as u32,
             bpm: 0.0,
+                gain: 0.0,
             genre: t["primaryGenreName"]
                 .as_str()
                 .unwrap_or_default()
@@ -1236,6 +1328,7 @@ fn push_spotify_tracks(json: &Value, out: &mut Vec<Candidate>) {
                 cover,
                 duration: (t["duration_ms"].as_u64().unwrap_or(0) / 1000) as u32,
                 bpm: 0.0,
+                gain: 0.0,
                 genre: String::new(),
                 rank: t["popularity"].as_i64().unwrap_or(0) * 10_000,
                 source: "spotify".into(),
@@ -1315,7 +1408,7 @@ fn mood_score(c: &Candidate, mood: &str) -> f32 {
     let bpm = c.bpm;
     match mood {
         "Бодрое" => {
-            if bpm >= 118.0 {
+            if bpm >= 115.0 {
                 3.0
             } else if bpm >= 100.0 {
                 1.0
@@ -1466,23 +1559,19 @@ fn passes_popularity(c: &Candidate) -> bool {
 }
 
 fn passes_mood_hard(c: &Candidate, mood: &str, activity: &str) -> bool {
-    let energetic = mood == "Бодрое" || activity == "Тренируюсь" || activity == "Вечеринка";
-    let calm = mood == "Спокойное" || activity == "Засыпаю" || mood == "Грустное";
-    // When BPM is known, enforce the requested tempo. Unknown BPM falls back to
-    // genre hints (or is kept with a score penalty) — many Deezer tracks report 0.
-    if energetic && c.bpm > 0.0 && c.bpm < 118.0 && !is_energetic_genre(&c.genre) {
-        return false;
-    }
-    if calm && c.bpm > 0.0 {
-        let limit = if mood == "Грустное" {
-            110.0
-        } else {
-            105.0
-        };
-        if c.bpm > limit && !is_calm_genre(&c.genre) {
-            return false;
-        }
-    }
+    // Explicit mood wins over potentially conflicting activity; otherwise activity
+    // adds a tempo preference. Unknown BPM is retained (not misread as 0), and
+    // known conflicting BPM is filtered. Genre/title checks still work when BPM=0.
+    let energetic = mood == "Бодрое"
+        || (mood.is_empty() && (activity == "Тренируюсь" || activity == "Вечеринка"));
+    let calm = mood == "Спокойное"
+        || mood == "Грустное"
+        || (mood.is_empty() && (activity == "Засыпаю" || activity == "Работаю / Учусь"));
+
+    if mood == "Бодрое" && c.bpm > 0.0 && c.bpm < 100.0 { return false; }
+    if energetic && c.bpm > 0.0 && c.bpm < 100.0 { return false; }
+    if mood == "Спокойное" && c.bpm > 122.0 { return false; }
+    if calm && c.bpm > 122.0 { return false; }
     true
 }
 
@@ -1629,6 +1718,33 @@ async fn gather_unknown_artists(
     gather_itunes_artists(client, &related_names, country, out).await;
 }
 
+/// Background metadata hydration for Deezer candidates: `/track/{id}` in
+/// bounded parallel batches + `/album/{id}` / `/artist/{id}` genre fallback.
+/// Unknown BPM / gain stay unknown; verification does not discard real music.
+async fn hydrate_deezer_metadata(client: &reqwest::Client, pool: &mut Vec<Candidate>) {
+    let jobs: Vec<(usize, i64)> = pool
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.source == "deezer" && c.id.is_some() && (c.bpm <= 0.0 || c.gain == 0.0 || c.genre.trim().is_empty()))
+        .take(180)
+        .filter_map(|(i, c)| c.id.map(|id| (i, id)))
+        .collect();
+    if jobs.is_empty() { return; }
+
+    let futures = jobs.iter().cloned().map(|(index, id)| {
+        let client = client.clone();
+        async move { (index, deezer_track_details(&client, id).await) }
+    });
+    let results: Vec<(usize, (f32, f32, String))> = stream::iter(futures).buffer_unordered(4).collect().await;
+    for (index, (bpm, gain, genre)) in results {
+        if let Some(c) = pool.get_mut(index) {
+            if bpm > 0.0 { c.bpm = bpm; }
+            if gain != 0.0 { c.gain = gain; }
+            if !genre.trim().is_empty() && c.genre.trim().is_empty() { c.genre = genre; }
+        }
+    }
+}
+
 fn filter_and_score(
     pool: Vec<Candidate>,
     filters: &WaveFilters,
@@ -1714,6 +1830,7 @@ fn filter_and_score(
         }
         score += mood_score(&c, &filters.mood);
         score += activity_score(&c, &filters.activity);
+        if c.gain != 0.0 { score += c.gain.clamp(-8.0, 4.0) * 0.08; } // Deezer `gain`, when known
         if filters.language == "Без слов" && is_instrumental(&c) {
             score += 2.0;
         }
@@ -1853,8 +1970,8 @@ fn select_tracks(mut ranked: Vec<Candidate>, character: &str, want: usize) -> Ve
     let cap = 2usize;
 
     if character == "Любимое" {
-        // 65% already completed/liked + 35% fresh hits from the same artists.
-        let known_quota = (want * 13) / 20;
+        // 75% already heard/liked + verified playlist tracks; 25% fresh hits.
+        let known_quota = (want * 3) / 4;
         let (known, fresh): (Vec<Candidate>, Vec<Candidate>) =
             ranked.drain(..).partition(|c| c.source == "history");
         let take = |items: Vec<Candidate>,
@@ -1959,10 +2076,24 @@ pub async fn wave_local_seed(
     state: State<'_, AppState>,
     count: Option<usize>,
     exclude: Option<Vec<String>>,
+    filters: Option<WaveFilters>,
+    seed: Option<WaveSeed>,
 ) -> Result<Vec<Track>, String> {
     let want = count.unwrap_or(8).clamp(3, 20);
     let skip: HashSet<String> = exclude.unwrap_or_default().into_iter().collect();
     reset_stale_wave_cache_once(&state);
+
+    // First responder 1: exact matching `wave_cache.json` entry (versioned +
+    // filter/seed keyed, music-only). First responder 2: verified cached library.
+    let filters = filters.unwrap_or_default();
+    let key = wave_cache_key(&filters, seed.as_ref());
+    if let Some(entry) = read_wave_cache(&state).entries.get(&key).cloned() {
+        if crate::state::now_unix() - entry.saved_at <= WAVE_CACHE_TTL_SECS {
+            let tracks = cached_wave_tracks(entry.tracks, &filters.language, &skip);
+            if !tracks.is_empty() { return Ok(tracks.into_iter().take(want).collect()); }
+        }
+    }
+
     Ok(music_local_fallback_tracks(&state, want, &skip).await)
 }
 
@@ -1982,8 +2113,16 @@ pub async fn wave_generate(
         filters
     };
     let want = count.unwrap_or(24).clamp(4, 60);
+    let cache_key = wave_cache_key(&filters, seed.as_ref());
+    let supplied_excluded: HashSet<String> = exclude.clone().unwrap_or_default().into_iter().collect();
+    let language = filters.language.clone(); // used by cache validation below
+    if let Some(entry) = read_wave_cache(&state).entries.get(&cache_key).cloned() {
+        if crate::state::now_unix() - entry.saved_at <= WAVE_CACHE_TTL_SECS {
+            let tracks = cached_wave_tracks(entry.tracks, &language, &supplied_excluded);
+            if !tracks.is_empty() { return Ok(tracks.into_iter().take(want).collect()); }
+        }
+    }
     let character = filters.character.clone();
-    let language = filters.language.clone();
     let country = if language == "На русском" {
         "ru"
     } else {
@@ -2031,7 +2170,7 @@ pub async fn wave_generate(
         // No verified Russian music seeds in the library: use Apple's RU music catalogue.
         pool.extend(itunes_search(&client, "русская музыка", "ru", 25).await);
     }
-    liked_seeds.truncate(8);
+    liked_seeds.truncate(10); // top-10 listened / liked artists
 
     // ---- Character-specific discovery ----------------------------------
     match character.as_str() {
@@ -2066,6 +2205,7 @@ pub async fn wave_generate(
                     cover: String::new(),
                     duration: 0,
                     bpm: 0.0,
+                gain: 0.0,
                     genre: String::new(),
                     rank: 700_000,
                     source: "history".into(),
@@ -2143,8 +2283,9 @@ pub async fn wave_generate(
     let energetic = filters.mood == "Бодрое"
         || filters.activity == "Тренируюсь"
         || filters.activity == "Вечеринка";
-    let calm =
-        filters.mood == "Спокойное" || filters.activity == "Засыпаю" || filters.mood == "Грустное";
+    let calm = filters.mood == "Спокойное" || filters.activity == "Засыпаю";
+    let happy = filters.mood == "Весёлое" || filters.activity == "Вечеринка";
+    let sad = filters.mood == "Грустное" || filters.activity == "Засыпаю";
     if energetic {
         gather_genre_queries(
             &client,
@@ -2153,7 +2294,8 @@ pub async fn wave_generate(
             &mut pool,
         )
         .await;
-    } else if calm {
+    }
+    if calm {
         gather_genre_queries(
             &client,
             &["chill", "acoustic", "r&b", "lo-fi"],
@@ -2161,6 +2303,22 @@ pub async fn wave_generate(
             &mut pool,
         )
         .await;
+    }
+    if happy {
+        let queries: &[&str] = if language == "На русском" {
+            &["весёлые песни", "танцевальная музыка", "feel good", "dance pop"]
+        } else {
+            &["happy pop", "feel good", "dance", "party", "summer hits"]
+        };
+        gather_genre_queries(&client, queries, country, &mut pool).await;
+    }
+    if sad {
+        let queries: &[&str] = if language == "На русском" {
+            &["грустные песни", "лиричный рэп", "melodic", "sad indie", "ballad"]
+        } else {
+            &["sad", "melancholy", "heartbreak", "indie", "melodic rap", "ballad"]
+        };
+        gather_genre_queries(&client, queries, country, &mut pool).await;
     }
 
     if pool.len() < want * 3 {
@@ -2190,6 +2348,10 @@ pub async fn wave_generate(
     excluded.extend(recently_played_keys(&profile));
     excluded.extend(disliked_keys(&profile));
     excluded.extend(history.iter().cloned());
+
+    // Hydrate Deezer BPM / gain / genre in background bounded batches before
+    // hard filtering + mood scoring. Unknown metadata does not reject real music.
+    let _ = tokio::time::timeout(Duration::from_millis(3000), hydrate_deezer_metadata(&client, &mut pool)).await;
 
     let ranked = filter_and_score(
         pool,
@@ -2249,6 +2411,8 @@ pub async fn wave_generate(
         tracks.extend(local);
     }
 
+    let tracks = cached_wave_tracks(tracks, &language, &HashSet::new());
+    save_wave_cache(&state, cache_key, tracks.clone(), &language);
     Ok(tracks)
 }
 

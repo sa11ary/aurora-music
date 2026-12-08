@@ -23,7 +23,7 @@ const REC_TIMEOUT_MS = 3000;
 
 /** Мусор, который умное перемешивание не должно подмешивать. */
 const SMART_JUNK_RE =
-  /karaoke|караоке|cover|кавер|slowed|reverb|nightcore|vlog|влог|stream|стрим|\blive\b|live at|8d audio|asmr/i;
+  /karaoke|караоке|cover|кавер|slowed|reverb|nightcore|vlog|влог|stream|стрим|\blive\b|live at|8d audio|asmr|урок|lesson|марафон|прохождение|гайд|tutorial|обзор|reaction|реакция|выпуск|серия|шоу|show|podcast|подкаст|интервью|interview|trailer|трейлер|shorts/i;
 
 export function smartArtistKey(artist: string): string {
   return artist
@@ -69,6 +69,21 @@ export interface SmartTaste {
   likedArtists: Set<string>;
   dislikedTracks: Set<string>;
   dislikedArtists: Set<string>;
+  /** Keys (`artist::title`) already heard in Aurora or wave history; soft-lower priority, not exclusion. */
+  playedTrackKeys?: Set<string>;
+}
+
+/**
+ * Fisher–Yates shuffle with `Math.random()`, returning a new array.
+ * No restoration of an older order and no deterministic taste pre-sort.
+ */
+export function fisherYatesShuffle<T>(source: T[]): T[] {
+  const result = source.slice();
+  for (let i = result.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [result[i], result[j]] = [result[j], result[i]];
+  }
+  return result;
 }
 
 /**
@@ -80,6 +95,7 @@ export async function loadSmartTaste(): Promise<SmartTaste> {
   const likedArtists = new Set<string>();
   const dislikedTracks = new Set<string>();
   const dislikedArtists = new Set<string>();
+  const playedTrackKeys = new Set<string>();
 
   try {
     const events = await api.listeningEvents();
@@ -87,6 +103,7 @@ export async function loadSmartTaste(): Promise<SmartTaste> {
     for (const e of events) {
       if (!e?.artist || !e?.title) continue;
       const key = smartTrackKey(e);
+      playedTrackKeys.add(key); // lower priority for anything heard in earlier sessions
       const kind = e.kind ?? "";
       let weight = kind === "completed" || kind === "like" || kind === "listening" ? 1.2 : kind === "skipped" ? -1 : 0.3;
       // Свежесть: последние две недели весят больше.
@@ -111,6 +128,9 @@ export async function loadSmartTaste(): Promise<SmartTaste> {
     for (const t of profile.dislikedTracks ?? []) {
       if (t?.artist && t?.title) dislikedTracks.add(smartTrackKey(t));
     }
+    for (const t of profile.recentlyPlayed ?? []) {
+      if (t?.artist && t?.title) playedTrackKeys.add(smartTrackKey(t));
+    }
     for (const a of profile.dislikedArtists ?? []) {
       if (a) dislikedArtists.add(smartArtistKey(a));
     }
@@ -118,52 +138,31 @@ export async function loadSmartTaste(): Promise<SmartTaste> {
     /* профиль недоступен — рекомендации всё равно соберём по артистам плейлиста */
   }
 
-  return { trackScore, likedArtists, dislikedTracks, dislikedArtists };
+  return { trackScore, likedArtists, dislikedTracks, dislikedArtists, playedTrackKeys };
 }
 
-/** Взвешенный Fisher–Yates: лайкнутое/дослушанное чаще идёт раньше, но без повторов. */
-export function weightedShuffle(source: Track[], score: Map<string, number>): Track[] {
-  return source
-    .map((track) => ({
-      track,
-      rank: Math.random() + (score.get(smartTrackKey(track)) ?? 0) * 0.35,
-    }))
-    .sort((a, b) => b.rank - a.rank)
-    .map((entry) => entry.track);
+/** Fresh Fisher–Yates shuffle for every Smart Shuffle activation; no restored order. */
+export function weightedShuffle(source: Track[], _score: Map<string, number>): Track[] {
+  return fisherYatesShuffle(source);
 }
 
-/**
- * 6–8 разных артистов текущего плейлиста, отсортированных по вкусу:
- * лайкнутые артисты и треки с высоким весом (дослушано > 70 %) — первыми.
- */
-export function pickSmartSeeds(playlist: Track[], taste: SmartTaste, limit = SMART_SEED_MAX): string[] {
-  const byArtist = new Map<string, { name: string; score: number; occurrences: number }>();
+/** 6–8 randomly sampled distinct playlist artists; neither liked nor frequent artists are pre-ranked. */
+export function pickSmartSeeds(playlist: Track[], _taste: SmartTaste, limit = SMART_SEED_MAX): string[] {
+  const byArtist = new Map<string, string>();
   for (const track of playlist) {
     if (!track?.artist) continue;
     const names = parseTrackArtists(track.artist, track.title);
     for (const name of names.length > 0 ? names : [track.artist]) {
       const key = smartArtistKey(name);
-      if (!key) continue;
-      const entry = byArtist.get(key) ?? { name: name.trim(), score: 0, occurrences: 0 };
-      entry.score += Math.max(0, taste.trackScore.get(smartTrackKey(track)) ?? 0);
-      entry.occurrences += 1;
-      byArtist.set(key, entry);
+      if (!key || byArtist.has(key)) continue;
+      byArtist.set(key, name.trim());
     }
   }
-  const ranked = [...byArtist.entries()]
-    .map(([key, entry]) => ({
-      name: entry.name,
-      // Лайк артиста — сильный сигнал; частые артисты — тоже (стиль плейлиста).
-      score:
-        entry.score +
-        (taste.likedArtists.has(key) ? 2.5 : 0) +
-        Math.min(1.5, entry.occurrences * 0.15) +
-        Math.random() * 0.9,
-    }))
-    .sort((a, b) => b.score - a.score)
-    .map((entry) => entry.name);
-
-  return ranked.slice(0, Math.max(0, Math.min(limit, ranked.length)));
+  const shuffled = fisherYatesShuffle([...byArtist.values()]);
+  const max = Math.max(0, Math.min(limit, shuffled.length));
+  const min = Math.min(max, SMART_SEED_MIN);
+  const count = min === max ? max : min + Math.floor(Math.random() * (max - min + 1));
+  return shuffled.slice(0, count);
 }
 
 /** Перемешивает кандидатов так, чтобы подряд не шли два одинаковых автора. */
@@ -241,7 +240,13 @@ export async function fetchSmartRecommendations(opts: {
     }
   }
 
-  return interleaveDistinctArtists(candidates);
+  // Fisher–Yates random pool + stable random partition: never heard before first,
+  // but previously played tracks are only down-weighted, never silently dropped.
+  const shuffled = fisherYatesShuffle(candidates);
+  const played = taste.playedTrackKeys ?? new Set<string>();
+  const fresh = shuffled.filter((track) => !played.has(smartTrackKey(track)));
+  const replayed = shuffled.filter((track) => played.has(smartTrackKey(track)));
+  return interleaveDistinctArtists([...fresh, ...replayed]);
 }
 
 /**
@@ -303,8 +308,7 @@ export function buildSmartQueue(
     const prev = out.length > 0 ? smartArtistKeys(out[out.length - 1]) : initialPrevKeys;
     const next = smartArtistKeys(ordered[cursor]);
     let pick = smart.findIndex((track) => !sharesArtist(track, prev) && !sharesArtist(track, next));
-    if (pick < 0) pick = smart.findIndex((track) => !sharesArtist(track, prev));
-    if (pick < 0) break;
+    if (pick < 0) continue; // skip a conflicting recommendation, NEVER drop playlist tracks or make a gap
     out.push(smart.splice(pick, 1)[0]);
   }
 

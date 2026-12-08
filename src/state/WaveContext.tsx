@@ -66,6 +66,7 @@ export function WaveProvider({ children }: { children: ReactNode }) {
   const seedRef = useRef<WaveSeed | null>(null); seedRef.current = seed;
   const [burst, setBurst] = useState(0);
   const [recentlyPlayed, setRecentlyPlayed] = useState<{ artist: string; title: string; at: number }[]>([]);
+  const waveRequestRef = useRef(0); // cancels stale filter/request responses
   const [likedTracks, setLikedTracks] = useState<{ artist: string; title: string }[]>([]);
   const [dislikedTracks, setDislikedTracks] = useState<{ artist: string; title: string }[]>([]);
 
@@ -92,25 +93,33 @@ export function WaveProvider({ children }: { children: ReactNode }) {
 
   const rebuildSkipped = useCallback(async () => {
     if (!runningRef.current) return;
+    const requestId = waveRequestRef.current;
     const replacements = await requestRecommendations(player.track ? { kind: "artist", artist: player.track.artist, title: player.track.title, trackId: player.track.id } : null, 5);
+    if (waveRequestRef.current !== requestId) return; // filters/request changed while loading
     player.addNextTracks(replacements.slice(0, 4));
   }, [player, requestRecommendations]);
 
   const injectLikedRecommendations = useCallback(async (t: Track) => {
+    const requestId = waveRequestRef.current;
     const replacements = await requestRecommendations({ kind: "artist", artist: t.artist, title: t.title, trackId: t.id }, 5, [trackKey(t)]);
+    if (waveRequestRef.current !== requestId) return; // stale request
     player.addNextTracks(replacements.slice(0, 3)); // 2–3 fresh hits by this artist + related artists
   }, [player, requestRecommendations]);
 
   const ensureMore = useCallback(async () => {
     if (!runningRef.current || loadingMoreRef.current || adjustingRef.current) return;
     loadingMoreRef.current = true; setLoadingMore(true);
+    const requestId = waveRequestRef.current;
+    const filtersSnapshot = filtersRef.current;
+    const seedSnapshot = seedRef.current;
     try {
       const existing = new Set(player.queue.map(trackKey));
       const exclude = [...existing];
-      const more = await api.waveGenerate(filtersRef.current, seedRef.current, 20, exclude);
-      const fresh = more.filter((t) => !existing.has(trackKey(t)));
+      const more = await api.waveGenerate(filtersSnapshot, seedSnapshot, 20, exclude);
+      if (!runningRef.current || waveRequestRef.current !== requestId) return; // stale filter / request
+      const fresh = (Array.isArray(more) ? more : []).filter((t) => !existing.has(trackKey(t)));
       if (fresh.length > 0) {
-        appendQueue(fresh);
+        appendQueue(fresh); // append-only; currently playing + already-heard tracks are untouched
       }
     } catch { /* keep playing; next trigger retries */ }
     finally { loadingMoreRef.current = false; setLoadingMore(false); }
@@ -148,62 +157,76 @@ export function WaveProvider({ children }: { children: ReactNode }) {
 
   const startWave = useCallback(async (waveSeed?: WaveSeed | null) => {
     const s = waveSeed ?? null;
+    const wasRunning = runningRef.current;
+    const currentlyPlaying = player.track;
+    const requestId = ++waveRequestRef.current;
+    const isCurrent = () => runningRef.current && waveRequestRef.current === requestId;
+
     setSeed(s); seedRef.current = s;
     setRunning(true); runningRef.current = true;
     setAdjusting(true); adjustingRef.current = true;
     setLoadingMore(false); loadingMoreRef.current = false;
     player.setWaveMode(true);
     player.clearUpNext(); // clear old preloaded queue + prefetch buffer immediately
-    // Hard-stop the previous playlist BEFORE any await: its channels are wiped so
-    // an old track can never keep playing while the new wave is resolving.
-    player.resetPlayback();
+    if (wasRunning) {
+      // Filter restarts clear ONLY the unplayed tail; currently sounding audio stays.
+      player.clearQueueAfterCurrent();
+    } else {
+      // Brand-new wave / playlist source: hard-stop BOTH channels BEFORE any await.
+      player.resetPlayback();
+    }
     lastRecordedRef.current = null;
-    // Failsafe: the wave UI must never show «Перестраиваем волну...» forever,
-    // even if the backend/owner of the promise wedges.
+
     const failsafe = window.setTimeout(() => {
-      adjustingRef.current = false;
-      setAdjusting(false);
-      loadingMoreRef.current = false;
-      setLoadingMore(false);
+      if (!isCurrent()) return;
+      adjustingRef.current = false; setAdjusting(false);
+      loadingMoreRef.current = false; setLoadingMore(false);
     }, 6500);
 
-    const known = new Set<string>((Array.isArray(player.queue) ? player.queue : []).map(trackKey));
+    const known = new Set<string>();
+    if (currentlyPlaying) known.add(trackKey(currentlyPlaying)); // never remove what's sounding
+    if (wasRunning && player.index > 0) {
+      player.queue.slice(0, player.index).forEach((t) => { if (t?.artist && t?.title) known.add(trackKey(t)); });
+    }
+
     const generate = () => api
       .waveGenerate(filtersRef.current, s, 24, [...known])
       .catch(() => [] as Track[]);
+    const deliver = (raw: Track[]): Track[] => {
+      const list = (Array.isArray(raw) ? raw : []).filter((t) => t?.artist && t?.title);
+      if (list.length === 0) return [];
+      if (wasRunning) player.replaceRemainingQueue(list); else player.playFrom(list, 0);
+      list.forEach((t) => known.add(trackKey(t)));
+      adjustingRef.current = false; setAdjusting(false);
+      return list;
+    };
 
-    // 1) Instant start (well under 1 s): first tracks from the cached library,
-    //    no network wait. The full recommendation batch is appended in background.
+    // 1) Instant first responder: matching `wave_cache.json` + verified cached
+    // library; full network recommendations are appended in background.
     let startedFromCache = false;
     try {
-      const local = await api.waveLocalSeed(12, [...known]);
-      if (!runningRef.current) return;
-      const list = (Array.isArray(local) ? local : []).filter((t) => t?.artist && t?.title);
-      if (list.length > 0) {
-        list.forEach((t) => known.add(trackKey(t)));
-        player.playFrom(list, 0);
-        startedFromCache = true;
-        adjustingRef.current = false; setAdjusting(false);
-      }
+      const local = await api.waveLocalSeed(12, [...known], filtersRef.current, s);
+      if (!isCurrent()) return;
+      const list = deliver(Array.isArray(local) ? local : []);
+      startedFromCache = list.length > 0;
     } catch { /* no cache yet — fall through to the network request */ }
 
     if (startedFromCache) {
-      // 2a) Already playing: only APPEND fresh tracks to the tail, never replace
-      //     the current queue[0] and never call playTrack again from an effect.
       void generate().then((more) => {
-        if (!runningRef.current) return;
-        const fresh = (Array.isArray(more) ? more : []).filter((t) => t?.artist && t?.title && !known.has(trackKey(t)));
+        if (!isCurrent()) return;
+        const fresh = (Array.isArray(more) ? more : [])
+          .filter((t) => t?.artist && t?.title && !known.has(trackKey(t)));
         fresh.forEach((t) => known.add(trackKey(t)));
-        if (fresh.length > 0) player.appendQueue(fresh);
+        if (fresh.length > 0) player.appendQueue(fresh); // APPEND only, never rewrite queue[0]
         window.clearTimeout(failsafe);
         adjustingRef.current = false; setAdjusting(false);
-        if (runningRef.current && fresh.length < 10) window.setTimeout(() => { void ensureMoreRef.current(); }, 0);
+        if (isCurrent() && fresh.length < 10) window.setTimeout(() => { if (isCurrent()) void ensureMoreRef.current(); }, 0);
       });
       return;
     }
 
-    // 2b) No cache: race the first responder with a 2.5 s deadline, then keep
-    //     waiting for the same request instead of firing a flood of retries.
+    // 2) No cache: race the first responder with 2.5 s; meanwhile the same
+    // request stays in flight and NOTHING extra is launched. First ready wins.
     let thin = false;
     try {
       const request = generate();
@@ -211,24 +234,23 @@ export function WaveProvider({ children }: { children: ReactNode }) {
         request,
         new Promise<Track[]>((resolve) => { window.setTimeout(() => resolve([]), 2500); }),
       ]);
-      if (!runningRef.current) return;
+      if (!isCurrent()) return;
       let list = Array.isArray(first) ? first : [];
       if (list.length === 0) {
-        list = await request; // deadline passed; the same in-flight request finishes
-        if (!runningRef.current) return;
+        list = await request;
+        if (!isCurrent()) return;
       }
       thin = list.length < 10;
-      if (list.length > 0) player.playFrom(list, 0);
-    } catch { /* silently skip in Моя волна; no `Не найдено на YouTube` / `Не удалось получить аудио` */ }
+      if (list.length > 0) deliver(list);
+    } catch { /* silently skip in Моя волна */ }
     finally {
       window.clearTimeout(failsafe);
-      adjustingRef.current = false; setAdjusting(false);
-      // Thin result → top up the tail in the background (never before playback).
-      if (runningRef.current && thin) window.setTimeout(() => { void ensureMoreRef.current(); }, 0);
+      if (isCurrent()) adjustingRef.current = false; setAdjusting(false);
+      if (isCurrent() && thin) window.setTimeout(() => { if (isCurrent()) void ensureMoreRef.current(); }, 0);
     }
   }, [player]);
 
-  const stopWave = useCallback(() => { setRunning(false); runningRef.current = false; player.setWaveMode(false); }, [player]);
+  const stopWave = useCallback(() => { waveRequestRef.current += 1; setRunning(false); runningRef.current = false; player.setWaveMode(false); }, [player]);
   const shake = useCallback(async () => { await startWave(seedRef.current); }, [startWave]);
 
   const setFilters = useCallback((next: Partial<WaveFilters>) => {
@@ -264,8 +286,10 @@ export function WaveProvider({ children }: { children: ReactNode }) {
     setBurst((b) => b + 1);
     toastRef.current("👎 Не будем рекомендовать этот трек и артиста", "info");
     void (async () => {
+      const requestId = waveRequestRef.current;
       try { await api.waveRecord(artist, t.title, "dislike", t.id); } catch { /* local instant UX stays */ }
       const replacements = await requestRecommendations(null, 6, [k, artistPrefix]);
+      if (waveRequestRef.current !== requestId) return; // filters/request changed
       player.removeArtistAndReplace(artist, replacements);
     })();
   }, [player, requestRecommendations]);
