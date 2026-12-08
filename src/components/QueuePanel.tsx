@@ -2,7 +2,7 @@ import { AnimatePresence, motion } from "framer-motion";
 import { ListMusic, Play, Sparkles, X } from "lucide-react";
 import clsx from "clsx";
 import { usePlayer } from "../state/PlayerContext";
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { formatTime } from "../lib/format";
 import { AddToPlaylist } from "./AddToPlaylist";
 import { ArtistLinks } from "./ArtistLinks";
@@ -11,10 +11,16 @@ import { Equalizer } from "./Equalizer";
 import { useTrackMeta } from "../lib/trackMeta";
 import type { Track } from "../types";
 
-function QueueArtists({ track }: { track: Track }) {
-  const meta = useTrackMeta(track.artist, track.title);
+/** Renders «Умное перемешивание» for a queue row; only the first visible rows
+ *  request metadata so opening a 1300-track queue never triggers a storm. */
+function QueueArtists({ track, withMeta }: { track: Track; withMeta: boolean }) {
+  const meta = useTrackMeta(withMeta ? track.artist : "", withMeta ? track.title : "");
   return <ArtistLinks artist={track.artist} title={track.title} artists={meta?.artists} />;
 }
+
+const PAST_VISIBLE = 5;
+const UPCOMING_VISIBLE = 50;
+const META_ROWS = 15;
 
 export function QueuePanel() {
   const player = usePlayer();
@@ -22,12 +28,21 @@ export function QueuePanel() {
   const queue = Array.isArray(player.queue) ? player.queue : [];
   const upNextQueue = Array.isArray(player.upNextQueue) ? player.upNextQueue : [];
   const smart = player.shuffleMode === "smart";
+  const [extraUpcoming, setExtraUpcoming] = useState(UPCOMING_VISIBLE);
+
+  // Sliding window: at most 5 played + N upcoming tracks are ever in the DOM.
+  const current = player.index;
+  const start = current >= 0 ? Math.max(0, current - PAST_VISIBLE) : 0;
+  const anchor = current >= 0 ? current : 0;
+  const end = Math.min(queue.length, anchor + extraUpcoming);
+  const hasMore = end < queue.length;
 
   useEffect(() => {
     if (!player.isQueueOpen) return;
-    const id = requestAnimationFrame(() => activeRef.current?.scrollIntoView({ behavior: "smooth", block: "center" }));
+    setExtraUpcoming(UPCOMING_VISIBLE); // fresh window each time the panel opens
+    const id = requestAnimationFrame(() => activeRef.current?.scrollIntoView({ block: "center" }));
     return () => cancelAnimationFrame(id);
-  }, [player.isQueueOpen, player.index]);
+  }, [player.isQueueOpen]);
 
   return (
     <AnimatePresence>
@@ -51,14 +66,14 @@ export function QueuePanel() {
             className="absolute bottom-[106px] right-3 top-3 z-30 flex w-[336px] flex-col overflow-hidden rounded-[22px] liquid-glass"
           >
             <div className="flex items-center justify-between border-b border-white/[0.06] px-5 py-4">
-              <div className="flex items-center gap-2">
-                <ListMusic className="h-4 w-4 text-white/45" />
-                <span className="text-[13px] font-semibold text-white/85">Очередь</span>
-                <span className="text-[11px] text-white/30">{queue.length}</span>
+              <div className="flex min-w-0 items-center gap-2">
+                <ListMusic className="h-4 w-4 shrink-0 text-white/45" />
+                <span className="shrink-0 text-[13px] font-semibold text-white/85">Очередь</span>
+                <span className="shrink-0 text-[11px] text-white/30">{queue.length}</span>
                 {smart && (
-                  <span className="flex items-center gap-1 rounded-full border border-[#ff8fa6]/30 bg-[#ff8fa6]/10 px-2 py-0.5 text-[10px] font-semibold text-[#ffb3c6]">
-                    <Sparkles className="h-3 w-3" />
-                    Умное перемешивание
+                  <span className="flex min-w-0 items-center gap-1 truncate rounded-full border border-[#ff8fa6]/30 bg-[#ff8fa6]/10 px-2 py-0.5 text-[10px] font-semibold text-[#ffb3c6]">
+                    <Sparkles className="h-3 w-3 shrink-0" />
+                    <span className="truncate">Умное перемешивание</span>
                   </span>
                 )}
               </div>
@@ -68,14 +83,13 @@ export function QueuePanel() {
                 whileHover={{ scale: 1.1, backgroundColor: "rgba(255,255,255,0.1)" }}
                 whileTap={{ scale: 0.9 }}
                 onClick={() => player.setQueueOpen(false)}
-                className="flex h-7 w-7 items-center justify-center rounded-full text-white/45"
+                className="ml-2 flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-white/45"
               >
                 <X className="h-3.5 w-3.5" />
               </motion.button>
             </div>
 
             <div className="scroll-area flex-1 overflow-y-auto px-2.5 py-2">
-
               {upNextQueue.length > 0 && (
                 <div className="mb-2">
                   <div className="mb-1 flex items-center justify-between px-1.5">
@@ -84,14 +98,16 @@ export function QueuePanel() {
                   </div>
                   {upNextQueue.map((t, i) => (
                     <div key={`upnext-${t.id}-${i}`} className="flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 hover:bg-white/[0.05]">
-                      <span className="min-w-0 truncate text-[12px] text-white/80">{t.title} · <QueueArtists track={t} /></span>
+                      <span className="min-w-0 truncate text-[12px] text-white/80">{t.title} · <QueueArtists track={t} withMeta={i < 5} /></span>
                       <button type="button" aria-label="Удалить" onClick={() => player.removeUpNext(i)} className="text-white/40 hover:text-white/80">✕</button>
                     </div>
                   ))}
                 </div>
               )}
 
-              <div className="px-1.5 pb-1 text-[10px] font-semibold uppercase tracking-[0.14em] text-white/40">Дальше из плейлиста</div>
+              <div className="px-1.5 pb-1 text-[10px] font-semibold uppercase tracking-[0.14em] text-white/40">
+                {smart ? "Дальше из плейлиста и рекомендации" : "Дальше из плейлиста"}
+              </div>
               {queue.length === 0 && (
                 <div className="px-4 py-10 text-center">
                   <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-white/[0.04] text-white/30">
@@ -104,26 +120,28 @@ export function QueuePanel() {
                 </div>
               )}
 
-              {queue.map((track, index) => {
-                const active = index === player.index;
+              {queue.slice(start, end).map((track, i) => {
+                const index = start + i;
+                const active = index === current;
+                const isSmart = track.isSmartShuffle === true;
+                const withMeta = i < META_ROWS; // lazy metadata: only the first 15 visible rows
                 return (
-                  <motion.div
+                  <div
                     key={`${track.id}-${index}`}
                     ref={active ? activeRef : undefined}
                     role="button"
                     tabIndex={0}
                     onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); player.jumpTo(index); } }}
-                    whileHover={{ backgroundColor: "rgba(255,255,255,0.055)" }}
-                    whileTap={{ scale: 0.99 }}
                     onClick={() => player.jumpTo(index)}
                     className={clsx(
-                      "group relative flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors",
-                      active && "bg-white/[0.075]",
-                      track.smartInserted &&
+                      "group relative flex w-full cursor-pointer items-center gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors duration-150",
+                      active ? "bg-white/[0.075]" : "bg-transparent hover:bg-white/[0.045]",
+                      isSmart &&
                         "bg-[#ff8fa6]/[0.055] before:absolute before:bottom-1.5 before:left-0 before:top-1.5 before:w-[2px] before:rounded-full before:bg-[#ff8fa6]/60",
+                      isSmart && !active && "hover:bg-[#ff8fa6]/[0.085]",
                     )}
                   >
-                    <div className="relative">
+                    <div className="relative shrink-0">
                       <Cover
                         src={track.cover}
                         trackId={track.id}
@@ -131,6 +149,7 @@ export function QueuePanel() {
                         className="h-9 w-9"
                         rounded="rounded-[6px]"
                         iconClassName="h-4 w-4"
+                        small
                       />
                       <span
                         className={clsx(
@@ -152,19 +171,35 @@ export function QueuePanel() {
                           active ? "text-[#ff7c98]" : "text-white/82",
                         )}
                       >
-                        {track.title}{track.smartInserted ? <span className="ml-1 text-[#ff8fa6]" title="Рекомендовано Умным перемешиванием">✨</span> : null}
+                        {track.title}
                       </div>
                       <div className="mt-0.5 truncate text-[10.5px] leading-tight text-white/38">
-                        <QueueArtists track={track} />{track.smartInserted ? <span className="ml-1 text-[#ff8fa6]">· рекомендация ✨</span> : ""}
+                        <QueueArtists track={track} withMeta={withMeta} />
                       </div>
+                      {isSmart && (
+                        <span className="mt-1 inline-flex items-center gap-1 rounded-full border border-[#ff8fa6]/25 bg-[#ff8fa6]/10 px-1.5 py-[1px] text-[9px] font-semibold leading-tight text-[#ffb3c6]">
+                          <Sparkles className="h-2.5 w-2.5 shrink-0" />
+                          Умное перемешивание
+                        </span>
+                      )}
                     </div>
                     <AddToPlaylist track={track} />
                     <span className="text-[10px] tabular-nums text-white/28">
                       {formatTime(track.duration)}
                     </span>
-                  </motion.div>
+                  </div>
                 );
               })}
+
+              {hasMore && (
+                <button
+                  type="button"
+                  onClick={() => setExtraUpcoming((count) => count + UPCOMING_VISIBLE)}
+                  className="mt-1 w-full rounded-xl border border-white/[0.07] bg-white/[0.03] px-3 py-2 text-[11.5px] font-medium text-white/60 transition-colors hover:bg-white/[0.07] hover:text-white/85"
+                >
+                  Показать ещё {Math.min(UPCOMING_VISIBLE, queue.length - end)}
+                </button>
+              )}
             </div>
 
             {player.queue.length > 0 && (
@@ -172,7 +207,7 @@ export function QueuePanel() {
                 {player.repeat === "one"
                   ? "Повтор текущего трека"
                   : smart
-                    ? "Умное перемешивание: рекомендации вплетены в очередь ✨"
+                    ? "Умное перемешивание: 3 трека плейлиста → 1 рекомендация ✨"
                     : player.shuffle
                       ? "Перемешивание включено"
                       : player.repeat === "all"

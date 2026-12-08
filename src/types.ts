@@ -7,8 +7,8 @@ export interface Track {
   duration: number;
   /** YouTube playlistItem id (`item.id`), required to delete from a playlist. */
   playlistItemId?: string | null;
-  /** «Умное перемешивание» temporary recommended insertion (not saved to source playlist). */
-  smartInserted?: boolean;
+  /** «Умное перемешивание»: временная рекомендация (не сохраняется в плейлист). */
+  isSmartShuffle?: boolean;
   /** All artists (incl. feats) from Deezer / Apple iTunes metadata, when known. */
   artists?: string[];
 }
