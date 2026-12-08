@@ -119,6 +119,16 @@ fn save_history(state: &AppState, history: &WaveHistory) {
     }
 }
 
+/// Reset a stale `wave_cache.json` once per process. Current «Моя волна» reads
+/// source caches only after music verification; old caches built from `LL` must
+/// not keep injecting ordinary YouTube videos after upgrading.
+pub fn reset_stale_wave_cache_once(state: &AppState) {
+    static WAVE_CACHE_RESET: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    if WAVE_CACHE_RESET.set(()).is_err() { return; }
+    let path = state.auth_path.with_file_name("wave_cache.json");
+    if path.exists() { let _ = fs::remove_file(path); }
+}
+
 fn push_history(state: &AppState, artist: &str, title: &str) {
     let artist = artist.trim();
     let title = title.trim();
@@ -231,6 +241,31 @@ pub const BLACKLISTED_WORDS: &[&str] = &[
     "блогерский",
     "разбор",
     "караоке",
+    // Lessons / tutorials / streams / vlogs / non-music videos, RU + EN.
+    "урок",
+    "уроки",
+    "lesson",
+    "lessons",
+    "tutorial",
+    "туториал",
+    "марафон",
+    "прохождение",
+    "гайд",
+    "guide",
+    "walkthrough",
+    "playthrough",
+    "gameplay",
+    "геймплей",
+    "обучение",
+    "stream",
+    "стрим",
+    "vlog",
+    "влог",
+    "podcast",
+    "подкаст",
+    "trailer",
+    "трейлер",
+    "shorts",
 ];
 
 fn is_word_boundary(c: char) -> bool {
@@ -555,6 +590,7 @@ fn collect_taste(state: &AppState, profile: &WaveProfile) -> Taste {
         add_artist(&mut taste, a, true, 2.0);
     }
     for t in &profile.liked_tracks {
+        if !wave_text_ok(&t.artist, &t.title) { continue; } // no non-music titles in «Моя волна»
         add_artist(&mut taste, &t.artist, true, 1.5);
         let k = norm_key(&t.artist, &t.title);
         taste.liked_tracks.insert(k.clone());
@@ -567,6 +603,7 @@ fn collect_taste(state: &AppState, profile: &WaveProfile) -> Taste {
         if event.artist.trim().is_empty() || event.title.trim().is_empty() {
             continue;
         }
+        if !wave_text_ok(&event.artist, &event.title) { continue; } // no lessons / vlogs / streams / non-music
         let k = norm_key(&event.artist, &event.title);
         let recency = if event.at > 0 && now - event.at < 60 * 86_400 {
             1.0
@@ -610,6 +647,7 @@ fn collect_taste(state: &AppState, profile: &WaveProfile) -> Taste {
     if let Some(lib) = state.get_cached_library() {
         for t in &lib.liked {
             if !music_duration_ok(t.duration) { continue; } // drop Shorts / vlogs / streams / podcasts
+            if !wave_text_ok(&t.artist, &t.title) { continue; } // ordinary LL videos are not music seeds
             add_artist(&mut taste, &t.artist, true, 1.5);
             let k = norm_key(&t.artist, &t.title);
             taste.liked_tracks.insert(k.clone());
@@ -645,6 +683,7 @@ fn collect_taste(state: &AppState, profile: &WaveProfile) -> Taste {
             if let Some(cache) = cached.as_ref() {
                 for (i, t) in cache.tracks.iter().enumerate() {
                     if !music_duration_ok(t.duration) { continue; } // shorts/vlogs/streams/podcasts are not music seeds
+                    if !wave_text_ok(&t.artist, &t.title) { continue; } // no lessons / reviews / non-music titles
                     let k = norm_key(&t.artist, &t.title);
                     taste.playlist_tracks.insert(k.clone());
                     taste.known_tracks.insert(k);
@@ -958,25 +997,31 @@ async fn gather_related_top(
     }
 }
 
-fn known_library_candidates(
+async fn known_library_candidates(
     state: &AppState,
     history: &HashSet<String>,
     recently_played: &HashSet<String>,
     out: &mut Vec<Candidate>,
 ) {
-    let Some(lib) = state.get_cached_library() else {
-        return;
-    };
+    let pool = cached_music_pool(state);
+    let mut youtube_ids: Vec<String> = Vec::new();
+    for t in &pool {
+        let id = t.id.trim();
+        if !id.is_empty() && !id.starts_with("spotify::") { youtube_ids.push(id.to_string()); }
+    }
+    let verified_music_ids = crate::youtube::music_video_ids(state, &youtube_ids).await;
+
     let mut seen = HashSet::new();
     let mut add_track = |t: &crate::models::Track, out: &mut Vec<Candidate>| {
-        if t.artist.trim().is_empty() || t.title.trim().is_empty() {
-            return;
-        }
+        if t.artist.trim().is_empty() || t.title.trim().is_empty() { return; }
         if !music_duration_ok(t.duration) { return; } // Shorts / vlogs / streams / podcasts / interviews are not music
+        if !wave_text_ok(&t.artist, &t.title) { return; } // no lessons / reviews / streams / non-music titles
+        let id = t.id.trim();
+        if id.is_empty() { return; }
+        let verified_music = id.starts_with("spotify::") || verified_music_ids.contains(id);
+        if !verified_music { return; } // ordinary `LL`, non-Music category, uncheckable video
         let key = norm_key(&t.artist, &t.title);
-        if history.contains(&key) || recently_played.contains(&key) || !seen.insert(key) {
-            return;
-        }
+        if history.contains(&key) || recently_played.contains(&key) || !seen.insert(key) { return; }
         out.push(Candidate {
             id: None,
             artist: t.artist.clone(),
@@ -991,19 +1036,7 @@ fn known_library_candidates(
             kind: "known".into(),
         });
     };
-    for t in &lib.liked {
-        add_track(t, out);
-    }
-    for pl in &lib.playlists {
-        let cache = state
-            .get_cached_playlist(&pl.id)
-            .or_else(|| state.get_cached_playlist(&format!("spotify_{}", pl.id)));
-        if let Some(cache) = cache {
-            for t in &cache.tracks {
-                add_track(t, out);
-            }
-        }
-    }
+    for t in &pool { add_track(t, out); }
 }
 
 async fn deezer_chart(client: &reqwest::Client, out: &mut Vec<Candidate>) {
@@ -1863,42 +1896,57 @@ fn select_tracks(mut ranked: Vec<Candidate>, character: &str, want: usize) -> Ve
 
 // ---- Public generation --------------------------------------------------
 
-/// Level 3 of the wave cascade: network-free tracks from the user's own
-/// library (likes + cached playlists). «Моя волна» must never end on an empty
-/// result, so this runs whenever the online pool came back thin.
-fn local_fallback_tracks(state: &AppState, want: usize, skip: &HashSet<String>) -> Vec<Track> {
+fn cached_music_pool(state: &AppState) -> Vec<crate::models::Track> {
+    let mut pool: Vec<crate::models::Track> = Vec::new();
+    let Some(lib) = state.get_cached_library() else { return pool; };
+    for t in &lib.liked { pool.push(t.clone()); }
+    for pl in &lib.playlists {
+        let cache = state
+            .get_cached_playlist(&pl.id)
+            .or_else(|| state.get_cached_playlist(&format!("spotify_{}", pl.id)));
+        if let Some(cache) = cache {
+            for t in &cache.tracks { pool.push(t.clone()); }
+        }
+    }
+    pool
+}
+
+fn wave_text_ok(artist: &str, title: &str) -> bool {
+    let hay = format!("{artist} {title}").to_lowercase();
+    !BLACKLISTED_WORDS.iter().any(|w| {
+        if w.contains(' ') { hay.contains(w) } else { contains_word(&hay, w) }
+    })
+}
+
+/// Level 3 of the wave cascade: tracks from the user's own library, but ONLY
+/// real music. Ordinary YouTube likes (`LL`, Gaming / Education / Blogs,
+/// lessons, streams…) are verified out via `snippet.categoryId == "10"`;
+/// `spotify::` music and title/duration checks stay available without YouTube.
+async fn music_local_fallback_tracks(state: &AppState, want: usize, skip: &HashSet<String>) -> Vec<Track> {
     let mut out: Vec<Track> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    let Some(lib) = state.get_cached_library() else {
-        return out;
-    };
-    {
-        let mut push = |t: &crate::models::Track, out: &mut Vec<Track>| {
-            if out.len() >= want || t.artist.trim().is_empty() || t.title.trim().is_empty() {
-                return;
-            }
-            if !music_duration_ok(t.duration) {
-                return;
-            }
-            let key = norm_key(&t.artist, &t.title);
-            if skip.contains(&key) || !seen.insert(key) {
-                return;
-            }
-            out.push(t.clone());
-        };
-        for t in &lib.liked {
-            push(t, &mut out);
-        }
-        for pl in &lib.playlists {
-            let cache = state
-                .get_cached_playlist(&pl.id)
-                .or_else(|| state.get_cached_playlist(&format!("spotify_{}", pl.id)));
-            if let Some(cache) = cache {
-                for t in &cache.tracks {
-                    push(t, &mut out);
-                }
-            }
-        }
+    let pool = cached_music_pool(state);
+
+    // Verify every raw YouTube id; don't trust cached `LL` / ordinary liked videos.
+    let mut youtube_ids: Vec<String> = Vec::new();
+    for t in &pool {
+        let id = t.id.trim();
+        if !id.is_empty() && !id.starts_with("spotify::") { youtube_ids.push(id.to_string()); }
+    }
+    let verified_music_ids = crate::youtube::music_video_ids(state, &youtube_ids).await;
+
+    for t in pool {
+        if out.len() >= want || t.artist.trim().is_empty() || t.title.trim().is_empty() { break; }
+        if !music_duration_ok(t.duration) { continue; }
+        if !wave_text_ok(&t.artist, &t.title) { continue; }
+        let id = t.id.trim();
+        if id.is_empty() { continue; } // unverified videos are not wave sources
+        let verified_music = id.starts_with("spotify::") || verified_music_ids.contains(id);
+        if !verified_music { continue; } // e.g. `LL`, non-Music category, uncheckable
+        let key = norm_key(&t.artist, &t.title);
+        if skip.contains(&key) || !seen.insert(key) { continue; }
+        out.push(t.clone());
+        if out.len() >= want { break; }
     }
     out
 }
@@ -1907,14 +1955,15 @@ fn local_fallback_tracks(state: &AppState, want: usize, skip: &HashSet<String>) 
 /// can start in well under a second while the full recommendation request runs
 /// in the background and is appended to the tail.
 #[tauri::command]
-pub fn wave_local_seed(
+pub async fn wave_local_seed(
     state: State<'_, AppState>,
     count: Option<usize>,
     exclude: Option<Vec<String>>,
-) -> Vec<Track> {
+) -> Result<Vec<Track>, String> {
     let want = count.unwrap_or(8).clamp(3, 20);
     let skip: HashSet<String> = exclude.unwrap_or_default().into_iter().collect();
-    local_fallback_tracks(&state, want, &skip)
+    reset_stale_wave_cache_once(&state);
+    Ok(music_local_fallback_tracks(&state, want, &skip).await)
 }
 
 #[tauri::command]
@@ -1925,6 +1974,7 @@ pub async fn wave_generate(
     count: Option<usize>,
     exclude: Option<Vec<String>>,
 ) -> Result<Vec<Track>, String> {
+    reset_stale_wave_cache_once(&state);
     let profile = load_profile(&state);
     let filters = if filters.character.is_empty() && filters.language.is_empty() {
         profile.filters.clone()
@@ -2044,7 +2094,7 @@ pub async fn wave_generate(
             gather_favorite_top(&client, &seeds, country, &mut pool).await;
             gather_related_top(&client, &seeds, country, &mut pool).await;
             let recently = recently_played_keys(&profile);
-            known_library_candidates(&state, &history, &recently, &mut pool);
+            known_library_candidates(&state, &history, &recently, &mut pool).await;
             if pool.is_empty() {
                 deezer_chart(&client, &mut pool).await;
             }
@@ -2195,7 +2245,7 @@ pub async fn wave_generate(
             skip.insert(norm_key(&t.artist, &t.title));
             skip.insert(norm_key(&primary_artist_name(&t.artist), &t.title));
         }
-        let local = local_fallback_tracks(&state, want.saturating_sub(tracks.len()).max(3), &skip);
+        let local = music_local_fallback_tracks(&state, want.saturating_sub(tracks.len()).max(3), &skip).await;
         tracks.extend(local);
     }
 

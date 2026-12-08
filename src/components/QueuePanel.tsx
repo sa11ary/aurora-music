@@ -1,4 +1,3 @@
-import { AnimatePresence, motion } from "framer-motion";
 import { ListMusic, Play, Sparkles, X } from "lucide-react";
 import clsx from "clsx";
 import { usePlayer } from "../state/PlayerContext";
@@ -40,32 +39,59 @@ export function QueuePanel() {
   useEffect(() => {
     if (!player.isQueueOpen) return;
     setExtraUpcoming(UPCOMING_VISIBLE); // fresh window each time the panel opens
-    const id = requestAnimationFrame(() => activeRef.current?.scrollIntoView({ block: "center" }));
+    const id = requestAnimationFrame(() => {
+      const el = activeRef.current;
+      if (!el) return;
+      const scroller = el.closest(".scroll-area");
+      if (!(scroller instanceof HTMLElement)) return;
+      // Scroll ONLY inside the queue, never the whole workspace (no reflow jolt).
+      const er = el.getBoundingClientRect();
+      const sr = scroller.getBoundingClientRect();
+      scroller.scrollTop += er.top - sr.top - (scroller.clientHeight - er.height) / 2;
+    });
     return () => cancelAnimationFrame(id);
   }, [player.isQueueOpen]);
 
+  const open = player.isQueueOpen;
+
   return (
-    <AnimatePresence>
-      {player.isQueueOpen && (
-        <>
-          <motion.div
-            key="queue-backdrop"
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.2 }}
-            onClick={() => player.setQueueOpen(false)}
-            className="absolute inset-0 z-30 bg-black/20"
-          />
-          <motion.aside
-            key="queue-panel"
-            initial={{ x: 340, opacity: 0 }}
-            animate={{ x: 0, opacity: 1 }}
-            exit={{ x: 340, opacity: 0 }}
-            transition={{ type: "spring", stiffness: 320, damping: 34 }}
-            className="absolute bottom-[106px] right-3 top-3 z-30 flex w-[336px] flex-col overflow-hidden rounded-[22px] liquid-glass"
-          >
-            <div className="flex items-center justify-between border-b border-white/[0.06] px-5 py-4">
+    <>
+      {/* Lightweight scrim: no reflow; blocks stray clicks only while open. */}
+      <div
+        aria-hidden={!open}
+        onClick={() => player.setQueueOpen(false)}
+        style={{
+          position: "absolute",
+          inset: 0,
+          zIndex: 30,
+          backgroundColor: "rgba(0,0,0,.18)",
+          opacity: open ? 1 : 0,
+          transition: "opacity 180ms ease",
+          pointerEvents: open ? "auto" : "none",
+          visibility: open ? "visible" : "hidden",
+        }}
+      />
+      <aside
+        key="queue-panel"
+        aria-hidden={!open}
+        // Overlay slides in with GPU-only `transform`; `<main>` never reflows.
+        className="flex flex-col overflow-hidden rounded-[22px] liquid-glass"
+        style={{
+          position: "absolute",
+          top: 0,
+          right: 0,
+          bottom: 0,
+          zIndex: 40,
+          width: "min(360px, 88vw)",
+          transform: open ? "translate3d(0, 0, 0)" : "translate3d(100%, 0, 0)",
+          pointerEvents: open ? "auto" : "none",
+          visibility: open ? "visible" : "hidden",
+          transition: "transform 220ms cubic-bezier(0.22, 1, 0.36, 1), visibility 220ms",
+          willChange: "transform",
+          contain: "layout paint style",
+        }}
+      >
+        <div className="flex items-center justify-between border-b border-white/[0.06] px-5 py-4">
               <div className="flex min-w-0 items-center gap-2">
                 <ListMusic className="h-4 w-4 shrink-0 text-white/45" />
                 <span className="shrink-0 text-[13px] font-semibold text-white/85">Очередь</span>
@@ -77,16 +103,14 @@ export function QueuePanel() {
                   </span>
                 )}
               </div>
-              <motion.button
+              <button
                 type="button"
                 aria-label="Закрыть очередь"
-                whileHover={{ scale: 1.1, backgroundColor: "rgba(255,255,255,0.1)" }}
-                whileTap={{ scale: 0.9 }}
                 onClick={() => player.setQueueOpen(false)}
-                className="ml-2 flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-white/45"
+                className="ml-2 flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-white/45 transition-transform hover:scale-110 hover:bg-white/10 active:scale-90"
               >
                 <X className="h-3.5 w-3.5" />
-              </motion.button>
+              </button>
             </div>
 
             <div className="scroll-area flex-1 overflow-y-auto px-2.5 py-2">
@@ -215,9 +239,7 @@ export function QueuePanel() {
                         : "Конец очереди после последнего трека"}
               </div>
             )}
-          </motion.aside>
-        </>
-      )}
-    </AnimatePresence>
+        </aside>
+    </>
   );
 }

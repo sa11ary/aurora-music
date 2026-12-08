@@ -62,6 +62,43 @@ async fn get_json(state: &AppState, url: &str) -> Result<Value, String> {
     Ok(json)
 }
 
+/// Confirmed YouTube Music ids only: `videos.list` + `snippet.categoryId == "10"`.
+/// Unconfirmed, private/deleted, non-music (Gaming / Education / Blogs…), or
+/// uncheckable videos are simply absent from the returned set.
+pub async fn music_video_ids(state: &AppState, ids: &[String]) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let ids: Vec<String> = ids
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| {
+            s.len() == 11
+                && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        })
+        .collect();
+    for chunk in ids.chunks(50) {
+        let mut url = match Url::parse(&format!("{API}/videos")) {
+            Ok(u) => u,
+            Err(_) => continue,
+        };
+        url.query_pairs_mut()
+            .append_pair("part", "snippet,contentDetails")
+            .append_pair("maxResults", "50")
+            .append_pair("id", &chunk.join(","))
+            .append_pair("fields", "items(id,snippet(categoryId))");
+        let Ok(json) = get_json(state, url.as_str()).await else { continue };
+        if let Some(items) = json["items"].as_array() {
+            for item in items {
+                let music = item["snippet"]["categoryId"].as_str() == Some("10");
+                let id = item["id"].as_str().unwrap_or_default().trim();
+                if music && !id.is_empty() {
+                    out.insert(id.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
 fn best_thumb(thumbnails: &Value) -> String {
     for key in ["maxres", "standard", "high", "medium", "default"] {
         if let Some(url) = thumbnails[key]["url"].as_str() {

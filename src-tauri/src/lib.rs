@@ -114,6 +114,7 @@ pub fn run() {
                 yt_dlp,
             );
             app.manage(state);
+            wave_engine::reset_stale_wave_cache_once(app.state::<AppState>().inner());
 
             let window = app
                 .get_webview_window("main")
