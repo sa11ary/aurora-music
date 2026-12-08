@@ -326,7 +326,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       if (!upcoming || upcoming.id === trackRef.current?.id) return;
       if (resolvedRef.current.has(upcoming.id)) return;
       // One yt-dlp request at a time — no parallel bursts that trigger YouTube bot checks.
-      void api.resolve(upcoming.id)
+      void api.resolve(upcoming.id, upcoming.duration || undefined)
         .then((value) => { if (!isHttpUrl(value)) resolvedRef.current.set(upcoming.id, value); })
         .catch(() => undefined);
     }, 1200);
@@ -364,7 +364,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
 
     try {
       let path = resolvedRef.current.get(nextTrack.id);
-      if (!path) { path = await api.resolve(nextTrack.id); if (!isHttpUrl(path)) resolvedRef.current.set(nextTrack.id,path); }
+      if (!path) { path = await api.resolve(nextTrack.id, nextTrack.duration || undefined); if (!isHttpUrl(path)) resolvedRef.current.set(nextTrack.id,path); }
       if (token !== loadToken.current) return;
       const src = toAudioSrc(path);
 
@@ -469,7 +469,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       try {
         let path = resolvedRef.current.get(nextTrack.id);
         if (!path) {
-          const resolvePromise = api.resolve(nextTrack.id);
+          const resolvePromise = api.resolve(nextTrack.id, nextTrack.duration || undefined);
           path = waveModeRef.current ? await withTimeout(resolvePromise, 5000) : await resolvePromise; // wave mode: max 5s
           // only cache local file paths for 0ms repeat; streams are re-resolved (TTL) + local fallback
           if (!isHttpUrl(path)) resolvedRef.current.set(nextTrack.id, path);

@@ -192,6 +192,42 @@ pub const BLACKLISTED_WORDS: &[&str] = &[
     "reaction",
     "remix",
     "mashup",
+    // Non-music videos: vlogs / bloggers / challenges / Shorts / podcasts / streams / films...
+    "vlog",
+    "challenge",
+    "prank",
+    "interview",
+    "podcast",
+    "stream",
+    "review",
+    "episode",
+    "series",
+    "show",
+    "film",
+    "movie",
+    "trailer",
+    "shorts",
+    "documentary",
+    "влог",
+    "челлендж",
+    "пранк",
+    "интервью",
+    "подкаст",
+    "стрим",
+    "реакция",
+    "обзор",
+    "выпуск",
+    "серия",
+    "шоу",
+    "фильм",
+    "трейлер",
+    "документальный",
+    "документальн",
+    "лекция",
+    "блогер",
+    "блогерский",
+    "разбор",
+    "караоке",
 ];
 
 fn is_word_boundary(c: char) -> bool {
@@ -570,6 +606,7 @@ fn collect_taste(state: &AppState, profile: &WaveProfile) -> Taste {
     // and recently added items; keep `playlist_tracks` for dedup / known checks.
     if let Some(lib) = state.get_cached_library() {
         for t in &lib.liked {
+            if !music_duration_ok(t.duration) { continue; } // drop Shorts / vlogs / streams / podcasts
             add_artist(&mut taste, &t.artist, true, 1.5);
             let k = norm_key(&t.artist, &t.title);
             taste.liked_tracks.insert(k.clone());
@@ -604,6 +641,7 @@ fn collect_taste(state: &AppState, profile: &WaveProfile) -> Taste {
 
             if let Some(cache) = cached.as_ref() {
                 for (i, t) in cache.tracks.iter().enumerate() {
+                    if !music_duration_ok(t.duration) { continue; } // shorts/vlogs/streams/podcasts are not music seeds
                     let k = norm_key(&t.artist, &t.title);
                     taste.playlist_tracks.insert(k.clone());
                     taste.known_tracks.insert(k);
@@ -925,6 +963,7 @@ fn known_library_candidates(
         if t.artist.trim().is_empty() || t.title.trim().is_empty() {
             return;
         }
+        if !music_duration_ok(t.duration) { return; } // Shorts / vlogs / streams / podcasts / interviews are not music
         let key = norm_key(&t.artist, &t.title);
         if history.contains(&key) || recently_played.contains(&key) || !seen.insert(key) {
             return;
@@ -1429,6 +1468,50 @@ fn passes_mood_hard(c: &Candidate, mood: &str, activity: &str) -> bool {
 
 // ---- Discovery helpers --------------------------------------------------
 
+async fn itunes_music_artist_verified(client: &reqwest::Client, name: &str, country: &str) -> bool {
+    let target = name.trim(); if target.is_empty() { return false; }
+    let q = encode(target);
+    let url = format!("{ITUNES_API}/search?term={q}&country={country}&media=music&entity=musicArtist&limit=3");
+    match client.get(url).send().await {
+        Ok(res) if res.status().is_success() => res.json::<Value>().await.map(|j| {
+            j["results"].as_array().map(|arr| arr.iter().any(|a| {
+                let candidate = a["artistName"].as_str().unwrap_or("").trim();
+                artist_name_matches(candidate, target)
+            })).unwrap_or(false)
+        }).unwrap_or(false),
+        _ => false,
+    }
+}
+
+async fn deezer_music_artist_verified(client: &reqwest::Client, name: &str) -> bool {
+    let target = name.trim(); if target.is_empty() { return false; }
+    let q = encode(target);
+    let Some(json) = deezer_get(client, &format!("{DEEZER_API}/search/artist?q={q}&limit=3")).await else { return false; };
+    let Some(arr) = json["data"].as_array() else { return false; };
+    arr.iter().take(3).any(|a| artist_name_matches(a["name"].as_str().unwrap_or("").trim(), target))
+}
+
+async fn music_artist_verified(client: &reqwest::Client, name: &str) -> bool {
+    let name = name.trim(); if name.is_empty() { return false; }
+    if deezer_music_artist_verified(client, name).await { return true; }
+    let country = if cyrillic(name) { "ru" } else { "us" };
+    itunes_music_artist_verified(client, name, country).await
+}
+
+async fn verified_music_artists(client: &reqwest::Client, artists: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for artist in artists {
+        let trimmed = artist.trim(); if trimmed.is_empty() { continue; }
+        let key = artist_key(trimmed); if key.is_empty() || !seen.insert(key) { continue; }
+        // Discard blogger / YouTube-channel seeds that aren't real music artists.
+        if music_artist_verified(client, trimmed).await { out.push(trimmed.to_string()); }
+    }
+    out
+}
+
+fn music_duration_ok(duration: u32) -> bool { (50..=480).contains(&duration) }
+
 async fn gather_deezer_artists(
     client: &reqwest::Client,
     artists: &[String],
@@ -1543,6 +1626,11 @@ fn filter_and_score(
             continue;
         }
         if !passes_popularity(&c) {
+            continue;
+        }
+        // My Wave is MUSIC ONLY. Reject Shorts / vlogs / streams / podcasts /
+        // challenges / interviews / films by title + artist + marker; require 50–480s.
+        if !(50..=480).contains(&c.duration) {
             continue;
         }
         if is_blacklisted_candidate(&c.artist, &c.title, &filters.language) {
@@ -1818,21 +1906,20 @@ pub async fn wave_generate(
     let mut seed_artists: Vec<String> = Vec::new();
     if let Some(s) = &seed {
         let artist = primary_artist_name(&s.artist);
-        if !artist.is_empty() {
-            seed_artists.push(artist.clone());
-        }
+        let artist_verified = !artist.is_empty() && music_artist_verified(&client, &artist).await;
+        if artist_verified { seed_artists.push(artist.clone()); } // never use blogger / non-music channel seeds
         let seed_country = if cyrillic(&artist) { "ru" } else { country };
-        if s.kind == "track" && !s.title.trim().is_empty() {
+        if artist_verified && s.kind == "track" && !s.title.trim().is_empty() {
             deezer_seed_track_candidates(&client, &artist, s.title.trim(), &mut pool).await;
             pool.extend(itunes_artist_tracks(&client, &artist, seed_country, 25).await);
-        } else if s.kind == "artist" && !artist.is_empty() {
+        } else if artist_verified && s.kind == "artist" && !artist.is_empty() {
             deezer_artist_candidates(&client, &artist, &mut pool, 12).await;
             pool.extend(itunes_artist_tracks(&client, &artist, seed_country, 25).await);
         }
     }
 
     // Language-aware favourite seeds (Russian artists only for "На русском").
-    let mut liked_seeds: Vec<String> = taste
+    let liked_seeds_input: Vec<String> = taste
         .artists
         .iter()
         .filter(|a| match language.as_str() {
@@ -1842,8 +1929,9 @@ pub async fn wave_generate(
         })
         .cloned()
         .collect();
+    let mut liked_seeds = verified_music_artists(&client, &liked_seeds_input).await; // Deezer / iTunes artists only
     if language == "На русском" && liked_seeds.is_empty() {
-        // No Russian seeds in the library: use Apple's RU catalogue as seeds.
+        // No verified Russian music seeds in the library: use Apple's RU music catalogue.
         pool.extend(itunes_search(&client, "русская музыка", "ru", 25).await);
     }
     liked_seeds.truncate(8);

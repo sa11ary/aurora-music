@@ -321,22 +321,31 @@ pub async fn search_tracks(
 }
 
 #[tauri::command]
-pub async fn resolve_track(state: State<'_, AppState>, video_id: String) -> Result<String, String> {
+pub async fn resolve_track(
+    state: State<'_, AppState>,
+    video_id: String,
+    expected_duration_sec: Option<u32>,
+) -> Result<String, String> {
     // Spotify-sourced tracks carry `spotify::<artist>::<title>`; resolve audio via YouTube.
     if let Some(rest) = video_id.strip_prefix("spotify::") {
         let mut parts = rest.splitn(2, "::");
         let artist = parts.next().unwrap_or_default();
         let title = parts.next().unwrap_or_default();
-        return resolve_spotify(&state, artist, title).await;
+        return resolve_spotify(&state, artist, title, expected_duration_sec).await;
     }
     ytdlp::resolve(&state, &video_id).await
 }
 
-async fn resolve_spotify(state: &AppState, artist: &str, title: &str) -> Result<String, String> {
+async fn resolve_spotify(
+    state: &AppState,
+    artist: &str,
+    title: &str,
+    expected_duration_sec: Option<u32>,
+) -> Result<String, String> {
     let query = format!("{artist} - {title}");
     let cache_key = format!("{artist}::{title}");
-    // NO YouTube API. Single `yt-dlp` call `ytsearch1... --print id --print urls` + caches (fast paths local/stream).
-    ytdlp::resolve_query_stream(state, &cache_key, &query).await
+    // Source-verified music only. `yt-dlp` gets `ytsearch5`, strict duration/category/channel filters.
+    ytdlp::resolve_query_stream(state, &cache_key, &query, expected_duration_sec).await
 }
 
 #[tauri::command]

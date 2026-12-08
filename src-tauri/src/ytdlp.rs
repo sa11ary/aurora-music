@@ -520,51 +520,178 @@ pub async fn check_youtube_id(state:&AppState,id:&str)->bool{ validate_id(id).is
 /// `yt-dlp` one-call resolution for Spotify / «Моя волна» / «Новые релизы» / `spotify::` tracks:
 /// `ytsearch1:<query> --print id --print urls -f bestaudio/best`, storing `video_id` in `search_cache`
 /// + direct stream in `stream_cache`. Fast `-g` style. `cache_key` alias `"artist::title"`.
-pub async fn resolve_query_stream(state: &AppState, cache_key: &str, query: &str) -> Result<String, String> {
-    // local cached audio first (0 ms), then stream cache
-    if let Some(vid) = find_search(state, cache_key, query) {
-        if let Some(p) = find_cached_audio(state, &vid) { return Ok(p); }
-        if let Some(url) = stream_cache_get(state, &vid) { spawn_local_download(state, &vid); return Ok(crate::audio_proxy::proxied_or_direct(&url)); }
-        return resolve(state, &vid).await; // id known, need stream
+const MIN_MUSIC_SECONDS: i64 = 50;
+const MAX_MUSIC_SECONDS: i64 = 480;
+const DURATION_TOLERANCE_SECONDS: i64 = 25;
+
+const NON_MUSIC_MARKERS: &[&str] = &[
+    // EN
+    "vlog", "challenge", "prank", "interview", "podcast", "stream", "reaction", "review",
+    "episode", "series", "show", "film", "movie", "trailer", "shorts", "short film",
+    "documentary", "lecture", "talk", "press conference", "karaoke", "cover", "tribute",
+    // RU / CIS
+    "влог", "челлендж", "пранк", "интервью", "подкаст", "стрим", "реакция", "обзор",
+    "выпуск", "серия", "шоу", "фильм", "трейлер", "shorts", "документальный", "документальн",
+    "лекция", "концерт реклам", "вечеринка блог", "блогер", "блогерский", "разбор",
+    "karaoke", "караоке", "cover", "трибьют", "tribute",
+];
+
+fn has_non_music_marker(artist: &str, title: &str, channel: &str) -> bool {
+    let hay = format!("{artist} {title} {channel}").to_lowercase();
+    NON_MUSIC_MARKERS.iter().any(|marker| hay.contains(marker))
+}
+
+fn categories_are_music(v: &serde_json::Value) -> bool {
+    v["categories"].as_array().map(|arr| {
+        arr.iter().filter_map(|x| x.as_str()).any(|x| x.trim().eq_ignore_ascii_case("Music"))
+    }).unwrap_or(false)
+}
+
+fn channel_name(v: &serde_json::Value) -> String {
+    v["channel"].as_str()
+        .or_else(|| v["uploader"].as_str())
+        .or_else(|| v["artist"].as_str())
+        .or_else(|| v["channel_title"].as_str())
+        .unwrap_or_default()
+        .trim().to_string()
+}
+
+fn stream_url(v: &serde_json::Value) -> Option<String> {
+    if let Some(url) = v["url"].as_str().or_else(|| v["urls"].as_str()).filter(|u| !u.trim().is_empty()) {
+        return Some(url.trim().to_string());
+    }
+    // Fallback: first selected audio format (still `-f bestaudio/best`, never a YouTube webpage URL).
+    if let Some(formats) = v["formats"].as_array() {
+        for f in formats {
+            let acodec = f["acodec"].as_str().unwrap_or("");
+            if acodec == "none" { continue; }
+            if let Some(url) = f["url"].as_str().filter(|u| !u.trim().is_empty()) { return Some(url.trim().to_string()); }
+        }
+    }
+    None
+}
+
+fn music_video_score(v: &serde_json::Value, expected_duration_sec: Option<u32>) -> Option<i32> {
+    let title = v["title"].as_str().unwrap_or_default().trim();
+    if title.is_empty() { return None; }
+    let artist = v["artist"].as_str().unwrap_or_default();
+    let channel = channel_name(v);
+    let hay_title_channel = format!("{title} {channel}").to_lowercase();
+    let webpage_url = v["webpage_url"].as_str()
+        .or_else(|| v["original_url"].as_str())
+        .unwrap_or_default().to_lowercase();
+    if webpage_url.contains("/shorts/") || webpage_url.contains("/live") || webpage_url.contains("/stream") { return None; }
+
+    // Hard reject anything that is not a music track, including Shorts / vlogs /
+    // podcasts / streams / challenges / blogger videos, regardless of source.
+    if has_non_music_marker(artist, title, &channel) { return None; }
+    if stream_url(v).is_none() { return None; }
+
+    let actual_duration = v["duration"].as_f64().unwrap_or(0.0);
+    if !actual_duration.is_finite() { return None; }
+    let actual = actual_duration.round() as i64;
+    if actual < MIN_MUSIC_SECONDS || actual > MAX_MUSIC_SECONDS { return None; }
+
+    let expected = expected_duration_sec.filter(|d| *d > 0).map(|d| d as i64);
+    if let Some(expected_duration) = expected {
+        if (actual - expected_duration).abs() > DURATION_TOLERANCE_SECONDS { return None; }
     }
 
+    let mut score = 0;
+    if categories_are_music(v) { score += 5; } // prefer category == Music
+    let lower_channel = channel.to_lowercase();
+    let official_channel = lower_channel.ends_with(" - topic")
+        || lower_channel.ends_with("- topic")
+        || lower_channel.contains("vevo")
+        || lower_channel.contains("official audio")
+        || lower_channel.contains("official");
+    let official_title = hay_title_channel.contains("official audio")
+        || hay_title_channel.contains("official music video")
+        || hay_title_channel.contains("official video");
+    if official_channel { score += 4; }
+    if official_title { score += 3; }
+    if v["is_live"].as_bool().unwrap_or(false) { return None; }
+    if let Some(status) = v["live_status"].as_str() {
+        if matches!(status, "is_live" | "is_upcoming" | "was_live" | "post_live" | "live") { return None; }
+    }
+    if let Some(expected_duration) = expected {
+        let diff = (actual - expected_duration).abs();
+        score += ((DURATION_TOLERANCE_SECONDS - diff).max(0) / 5) as i32;
+    }
+    Some(score)
+}
+
+async fn validate_cached_music_id(state: &AppState, video_id: &str, expected_duration_sec: Option<u32>) -> bool {
+    let mut cmd = ytdlp_command(); apply_fast_flags(&mut cmd); apply_cookies(&mut cmd, state);
+    let output = match tokio::time::timeout(Duration::from_secs(12), cmd
+        .arg("--print-json").arg("--skip-download").arg(watch_url(video_id))
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true)
+        .output()).await { Ok(Ok(o)) if o.status.success() => o, _ => return false };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let Some(line) = stdout.lines().find(|l| l.trim_start().starts_with('{')) else { return false; };
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(line.trim()) else { return false; };
+    music_video_score(&json, expected_duration_sec).is_some()
+}
+
+pub async fn resolve_query_stream(
+    state: &AppState,
+    cache_key: &str,
+    query: &str,
+    expected_duration_sec: Option<u32>,
+) -> Result<String, String> {
+    let nkey = normalize_query(query); let akey = normalize_query(cache_key);
     let _binary = ensure_binary(state, None).await.ok_or("YTDLP_MISSING")?;
-    let attempts = query_attempts(query); let nkey = normalize_query(query); let akey = normalize_query(cache_key);
+
+    // Reuse cache ONLY if it still passes the current music + duration checks.
+    if let Some(vid) = find_search(state, cache_key, query) {
+        if validate_cached_music_id(state, &vid, expected_duration_sec).await {
+            if let Some(p) = find_cached_audio(state, &vid) { return Ok(p); }
+            if let Some(url) = stream_cache_get(state, &vid) { spawn_local_download(state, &vid); return Ok(crate::audio_proxy::proxied_or_direct(&url)); }
+            // Continue to a fresh stream URL for an already verified `vid`.
+            if let Ok(url) = run_get_url(state, &watch_url(&vid)).await {
+                stream_cache_put(state, &vid, &url); spawn_local_download(state, &vid); return Ok(crate::audio_proxy::proxied_or_direct(&url));
+            }
+        }
+    }
+
+    let base_query = query.trim().trim_end_matches("official audio").trim();
+    let search_arg = format!("ytsearch5:{base_query} official audio");
     let mut last_err = String::new();
     let mut auth_blocked = false;
 
-    for attempt in attempts {
-        let search_arg = format!("ytsearch1:{attempt}");
-        let mut cmd = ytdlp_command(); apply_fast_flags(&mut cmd); apply_cookies(&mut cmd, state);
-        let output = match tokio::time::timeout(Duration::from_secs(12), cmd
-            .arg(&search_arg).arg("--print").arg("id").arg("--print").arg("urls").arg("--skip-download")
-            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true)
-            .output()).await { Ok(Ok(o)) => o, Ok(Err(e)) => { last_err = e.to_string(); continue; } Err(_) => { last_err = "timeout".into(); continue; } };
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-            // «Sign in to confirm you're not a bot» / 18+ — retrying other queries can't help.
-            if is_auth_error(&stderr) { auth_blocked = true; break; }
-            last_err = stderr; continue;
-        }
+    let mut cmd = ytdlp_command(); apply_fast_flags(&mut cmd); apply_cookies(&mut cmd, state);
+    let output = match tokio::time::timeout(Duration::from_secs(18), cmd
+        .arg(&search_arg).arg("--print-json").arg("--skip-download")
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true)
+        .output()).await { Ok(Ok(o)) => o, Ok(Err(e)) => { last_err=e.to_string(); return Err(last_err); } Err(_) => return Err("timeout".into()) };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        if is_auth_error(&stderr) { auth_blocked = true; } else { last_err = stderr; }
+    } else {
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let mut lines = stdout.lines().map(|l| l.trim()).filter(|l| !l.is_empty());
-        let video_id = lines.next().unwrap_or("").trim().to_string();
-        let stream_url = lines.next().unwrap_or("").trim().to_string();
-        if video_id.is_empty() || stream_url.is_empty() { continue; }
-        if validate_id(&video_id).is_err() { continue; }
-
-        // write search_cache + legacy + stream_cache
-        let mut search = read_search_cache(state); search.insert(nkey.clone(), video_id.clone()); search.insert(akey.clone(), video_id.clone()); write_search_cache(state, &search);
-        let legacy_path = app_data_of(state).join("spotify_to_youtube.json");
-        if let Ok(raw)=std::fs::read_to_string(&legacy_path) { if let Ok(mut legacy)=serde_json::from_str::<std::collections::HashMap<String,String>>(&raw){ legacy.insert(cache_key.to_string(),video_id.clone()); if let Ok(j)=serde_json::to_string(&legacy){let _=std::fs::write(legacy_path,j);} } }
-        stream_cache_put(state, &video_id, &stream_url);
-        spawn_local_download(state, &video_id);
-        return Ok(crate::audio_proxy::proxied_or_direct(&stream_url));
+        let mut accepted: Vec<(i32, serde_json::Value)> = Vec::new();
+        for line in stdout.lines() {
+            let trimmed = line.trim(); if trimmed.is_empty() { continue; }
+            let Ok(json) = serde_json::from_str::<serde_json::Value>(trimmed) else { continue; };
+            if let Some(score) = music_video_score(&json, expected_duration_sec) { accepted.push((score, json)); }
+        }
+        accepted.sort_by(|a, b| b.0.cmp(&a.0));
+        if let Some((_, v)) = accepted.into_iter().next() {
+            let video_id = v["id"].as_str().unwrap_or_default().trim().to_string();
+            let stream = stream_url(&v).unwrap_or_default();
+            if !video_id.is_empty() && validate_id(&video_id).is_ok() && !stream.is_empty() {
+                let mut search = read_search_cache(state); search.insert(nkey.clone(), video_id.clone()); search.insert(akey.clone(), video_id.clone()); write_search_cache(state, &search);
+                let legacy_path = app_data_of(state).join("spotify_to_youtube.json");
+                if let Ok(raw)=std::fs::read_to_string(&legacy_path) { if let Ok(mut legacy)=serde_json::from_str::<std::collections::HashMap<String,String>>(&raw){ legacy.insert(cache_key.to_string(),video_id.clone()); if let Ok(j)=serde_json::to_string(&legacy){let _=std::fs::write(legacy_path,j);} } }
+                stream_cache_put(state, &video_id, &stream); spawn_local_download(state, &video_id);
+                return Ok(crate::audio_proxy::proxied_or_direct(&stream));
+            }
+        }
     }
 
     if auth_blocked { return Err("NEED_COOKIES: YouTube требует вход для этого трека.".into()); }
     on_extract_error(state, &akey);
-    Err(if last_err.is_empty() { format!("Не найдено на YouTube: {query}") } else { friendly_error(&last_err) })
+    Err(if last_err.is_empty() { format!("Не найдено музыкальное аудио на YouTube: {query}") } else { friendly_error(&last_err) })
 }
 
 fn find_search(state: &AppState, cache_key: &str, query: &str) -> Option<String> {
@@ -686,3 +813,50 @@ mod tests {
     }
 }
 
+
+#[cfg(test)]
+mod music_filter_tests {
+    use super::*;
+
+    fn probe(title: &str, duration: u32) -> serde_json::Value {
+        serde_json::json!({
+            "id": "abc123",
+            "title": title,
+            "channel": "Artist - Topic",
+            "duration": duration,
+            "categories": ["Music"],
+            "url": "https://example.invalid/audio"
+        })
+    }
+
+    #[test]
+    fn music_only_filter_rejects_non_music_and_wrong_duration() {
+        let good = probe("Artist - Song (Official Audio)", 180);
+        assert!(music_video_score(&good, Some(180)).unwrap() >= 5 + 4 + 3);
+
+        for marker in ["vlog", "челлендж", "пранк", "интервью", "подкаст", "стрим", "реакция", "обзор", "выпуск", "серия", "шоу", "фильм", "трейлер", "Shorts", "влог"] {
+            let bad = probe(&format!("Song {marker}"), 180);
+            assert!(music_video_score(&bad, Some(180)).is_none(), "marker accepted: {marker}");
+        }
+        assert!(music_video_score(&probe("Song", 49), None).is_none());
+        assert!(music_video_score(&probe("Song", 481), None).is_none());
+        assert!(music_video_score(&probe("Song", 50), None).is_some());
+        assert!(music_video_score(&probe("Song", 480), None).is_some());
+        assert!(music_video_score(&probe("Song", 173), Some(199)).is_none()); // diff > 25
+        assert!(music_video_score(&probe("Song", 174), Some(199)).is_some()); // diff == 25
+        assert!(music_video_score(&probe("Song", 175), Some(199)).is_some()); // diff == 24
+        assert!(music_video_score(&probe("Song", 223), Some(199)).is_some()); // diff == 24
+        assert!(music_video_score(&probe("Song", 224), Some(199)).is_some()); // diff == 25
+        assert!(music_video_score(&probe("Song", 225), Some(199)).is_none()); // diff > 25
+        let mut shorts = probe("Song", 60); shorts["webpage_url"] = serde_json::json!("https://www.youtube.com/shorts/abc"); assert!(music_video_score(&shorts, None).is_none());
+    }
+
+    #[test]
+    fn music_category_and_official_source_have_priority() {
+        let mut official = probe("Artist - Song Official Audio", 180); official["channel"] = serde_json::json!("ArtistVEVO");
+        let official_score = music_video_score(&official, None).unwrap();
+        let mut plain = probe("Song", 180); plain["channel"] = serde_json::json!("Random channel"); plain["categories"] = serde_json::json!([]);
+        let plain_score = music_video_score(&plain, None).unwrap();
+        assert!(official_score > plain_score);
+    }
+}

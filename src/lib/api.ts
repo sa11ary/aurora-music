@@ -15,7 +15,7 @@ export const api = {
   playlist: (playlistId: string) =>
     invoke<Track[]>("get_playlist", { playlistId }),
   search: (query: string) => invoke<Track[]>("search_tracks", { query }),
-  resolve: (videoId: string) => invoke<string>("resolve_track", { videoId }),
+  resolve: (videoId: string, expectedDurationSec?: number) => invoke<string>("resolve_track", { videoId, expectedDurationSec }),
   palette: (url: string) => invoke<RGB[]>("get_palette", { url }),
   clearCache: () => invoke<number>("clear_audio_cache"),
   invalidateStream: (videoId: string) => invoke<void>("invalidate_stream", { videoId }),
