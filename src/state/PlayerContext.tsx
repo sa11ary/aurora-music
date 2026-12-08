@@ -987,6 +987,10 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
 
   const removeArtistAndReplace = useCallback((artist: string, replacements: Track[]) => {
     const dislikedKeys = artistKeysForTrack(artist); if (dislikedKeys.length === 0) return;
+    const notDisliked = (t: Track) => !artistMatchesAny(t.artist, t.title, dislikedKeys);
+    // Filter immediate up-next + shuffle source + remaining queue, not just one snapshot.
+    upNextRef.current = upNextRef.current.filter(notDisliked); setUpNextQueueState(upNextRef.current);
+    originalQueueRef.current = originalQueueRef.current.filter(notDisliked);
     const current = queueRef.current.slice();
     const cur = indexRef.current;
     if (current.length === 0) return;

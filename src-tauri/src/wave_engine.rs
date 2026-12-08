@@ -848,7 +848,7 @@ async fn gather_favorite_top(
                 }
                 local.extend(tracks.into_iter().take(10));
             }
-            let mut itunes = itunes_artist_tracks(&client, &artist, &country, 12).await; // supplement RU/CIS + exact match
+            let mut itunes = itunes_artist_tracks(&client, &artist, if cyrillic(&artist) { "ru" } else { country.as_str() }, 12).await; // supplement RU/CIS + exact match
             for t in &mut itunes {
                 t.kind = "favorite".into();
             }
