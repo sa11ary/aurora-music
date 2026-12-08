@@ -5,6 +5,8 @@ export const api = {
   status: () => invoke<AuthStatus>("get_status"),
   saveCredentials: (clientId: string, clientSecret: string) =>
     invoke<AuthStatus>("save_credentials", { clientId, clientSecret }),
+  setYoutubeDataApiKey: (apiKey: string) => invoke<AuthStatus>("set_youtube_data_api_key", { apiKey }),
+  getYoutubeQuota: () => invoke<YouTubeQuotaStatus>("get_youtube_quota"),
   login: () => invoke<AuthStatus>("oauth_login"),
   logout: () => invoke<AuthStatus>("logout"),
   setCookiesPath: (path: string) => invoke<AuthStatus>("set_cookies_path", { path }),
@@ -86,6 +88,15 @@ export const api = {
   waveReset: () => invoke<void>("wave_reset"),
   waveSetFilters: (filters: WaveFilters) => invoke<void>("wave_set_filters", { filters }),
 };
+
+export interface YouTubeQuotaStatus {
+  usedToday: number;
+  softDailyLimit: number;
+  freeDailyLimit: number;
+  remainingSoft: number;
+  reset: string;
+  keySet: boolean;
+}
 
 export interface ListeningEvent { at:number; month:string; artist:string; title:string; trackId:string; seconds:number; wave:boolean; kind?:string; }
 

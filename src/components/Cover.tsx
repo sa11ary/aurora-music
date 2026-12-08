@@ -7,6 +7,9 @@ interface CoverProps {
   src?: string | null;
   trackId?: string;
   alt: string;
+  /** Artist + title for square iTunes artwork fallback. */
+  artist?: string | null;
+  title?: string | null;
   className?: string;
   rounded?: string;
   iconClassName?: string;
@@ -18,15 +21,19 @@ export function Cover({
   src,
   trackId,
   alt,
+  artist,
+  title,
   className,
   rounded = "rounded-xl",
   iconClassName,
   small = false,
 }: CoverProps) {
   const [stage, setStage] = useState(0);
+  const [itunesCover, setItunesCover] = useState<string | null>(null);
 
   useEffect(() => {
     setStage(0);
+    setItunesCover(null);
   }, [src]);
 
   // YouTube only guarantees hqdefault; maxresdefault exists for most but not
@@ -42,6 +49,28 @@ export function Cover({
   // Small row thumbnails: downscale YouTube art to `mqdefault` (medium) instead of HD.
   const rendered = small ? smallVariant(source, trackId) : source;
   const palette = fallbackPalette(trackId || alt || "aurora");
+  const hasSquareGoogleCover = Boolean(rendered?.startsWith("https://lh3.googleusercontent.com"));
+  const displayedCover = hasSquareGoogleCover ? rendered : (itunesCover ?? rendered);
+
+  useEffect(() => {
+    let cancelled = false;
+    setItunesCover(null);
+    const queryArtist = (artist ?? "").trim();
+    const queryTitle = (title ?? alt).trim();
+    if (hasSquareGoogleCover || !queryTitle) return () => { cancelled = true; };
+
+    const term = encodeURIComponent(`${queryArtist} ${queryTitle}`.trim());
+    const url = `https://itunes.apple.com/search?term=${term}&entity=song&limit=1`;
+    void fetch(url)
+      .then((response) => (response.ok ? response.json() : null))
+      .then((json: { results?: { artworkUrl100?: string }[] } | null) => {
+        if (cancelled) return;
+        const artwork = json?.results?.[0]?.artworkUrl100;
+        if (artwork) setItunesCover(artwork.replace("100x100", "600x600"));
+      })
+      .catch(() => undefined);
+    return () => { cancelled = true; };
+  }, [alt, artist, hasSquareGoogleCover, title]);
 
   return (
     <div
@@ -51,15 +80,16 @@ export function Cover({
         className,
       )}
     >
-      {rendered ? (
+      {displayedCover ? (
         <img
-          src={rendered}
+          src={displayedCover}
           alt={alt}
           loading="lazy"
           decoding="async"
           draggable={false}
-          onError={() => setStage((current) => current + 1)}
+          onError={() => { if (itunesCover) setItunesCover(null); else setStage((current) => current + 1); }}
           className="h-full w-full object-cover"
+          style={{ aspectRatio: "1 / 1", objectFit: "cover" }}
         />
       ) : (
         <div

@@ -41,7 +41,9 @@ fn eval_rule(rule:&SmartPlaylist, recs:&[ListeningRec], liked:&[(String,String)]
     for r in recs { if r.artist.trim().is_empty()||r.title.trim().is_empty(){continue;} let k=key(&r.artist,&r.title); let e=map.entry(k).or_insert((r.artist.clone(),r.title.clone(),0,0,false,false,r.track_id.clone())); let counted=matches!(r.kind.as_str(),"listening"|"completed"|"like"); if counted{e.2+=1;} e.3=e.3.max(r.at); e.4|=r.kind=="like"; e.5|=r.kind=="completed"; if e.6.is_empty(){e.6=r.track_id.clone();} }
     for (a,t) in liked { let k=key(a,t); let e=map.entry(k).or_insert((a.clone(),t.clone(),0,0,false,false,format!("spotify::{a}::{t}"))); e.4=true; if e.3==0{e.3=now;} }
 
-    let mut rows:Vec<(String,String,i32,i64,bool,bool)>=map.into_values().map(|x|(x.0,x.1,x.2,x.3,x.4,x.5)).collect();
+    let mut rows:Vec<(String,String,i32,i64,bool,bool)>=Vec::new();
+    let mut track_ids:std::collections::HashMap<String,String>=std::collections::HashMap::new();
+    for (k,x) in map { track_ids.insert(k,x.6.clone()); rows.push((x.0,x.1,x.2,x.3,x.4,x.5)); }
     let min_plays=match id {"smart-forgotten"=>3,_=>rule.min_plays}.max(0); let only_liked=if id=="smart-fresh-likes"{true}else{rule.only_liked}; let artist_filter=rule.artist_filter.trim().to_lowercase(); let limit=match id {"smart-fresh-likes"=>50,_=> if rule.limit==0{50}else{rule.limit}};
     rows.retain(|r| if id=="smart-weekly" { r.3>=now-7*86400 } else if id=="smart-forgotten" { r.2>=3 && r.3>0 && r.3<now-30*86400 } else if id=="smart-drive" { r.3==0 || r.3>=now-90*86400 } else { true });
     if id=="smart-drive" { rows.retain(energy); }
@@ -51,7 +53,7 @@ fn eval_rule(rule:&SmartPlaylist, recs:&[ListeningRec], liked:&[(String,String)]
     if !artist_filter.is_empty(){ rows.retain(|r|r.0.to_lowercase().contains(&artist_filter)); }
 
     match id { "smart-fresh-likes"=>rows.sort_by(|a,b|b.3.cmp(&a.3)), _ if rule.sort=="recent"=>rows.sort_by(|a,b|b.3.cmp(&a.3)), _ if rule.sort=="alphabetical"=>rows.sort_by(|a,b|a.1.cmp(&b.1).then(a.0.cmp(&b.0))), _=>rows.sort_by(|a,b|b.2.cmp(&a.2).then(b.3.cmp(&a.3))) }
-    rows.into_iter().take(limit).map(|r|mk_track(&r.0,&r.1,"")).collect()
+    rows.into_iter().take(limit).map(|r| { let track_id=track_ids.get(&key(&r.0,&r.1)).cloned().unwrap_or_default(); mk_track(&r.0,&r.1,&track_id) }).collect()
 }
 
 #[tauri::command]

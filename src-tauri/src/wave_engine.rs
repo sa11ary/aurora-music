@@ -22,7 +22,7 @@ use crate::state::AppState;
 pub const DEEZER_API: &str = "https://api.deezer.com";
 pub const ITUNES_API: &str = "https://itunes.apple.com";
 /// Bump whenever source filtering / scoring changes; stale `wave_cache.json` rebuilds.
-const WAVE_CACHE_VERSION: u32 = 3;
+const WAVE_CACHE_VERSION: u32 = 4;
 const WAVE_CACHE_TTL_SECS: i64 = 600;
 /// Hard per-request timeout: «Моя волна» must never spin forever on a slow API.
 const WAVE_NET_TIMEOUT: Duration = Duration::from_secs(4);
@@ -149,7 +149,8 @@ fn cached_wave_tracks(mut tracks: Vec<Track>, language_filter: &str, excluded: &
         if !wave_text_ok(&t.artist, &t.title) { return false; }
         if is_blacklisted_candidate(&t.artist, &t.title, language_filter) { return false; }
         let key = norm_key(&t.artist, &t.title);
-        !excluded.contains(&key)
+        let id = t.id.trim();
+        !excluded.contains(&key) && (id.is_empty() || !excluded.contains(id))
     });
     tracks
 }
@@ -260,6 +261,26 @@ impl Candidate {
 pub const BLACKLISTED_WORDS: &[&str] = &[
     "karaoke",
     "кавер",
+    // Video-clip / live / lyric / loop junk: official audio only.
+    "official video",
+    "official music video",
+    "music video",
+    "musicvideo",
+    "video clip",
+    "videoclip",
+    "mv",
+    "клип",
+    "видеоклип",
+    "concert",
+    "концерт",
+    "lyric",
+    "lyrics",
+    "текст",
+    "snippet",
+    "1 hour",
+    "1hour",
+    "1-hour",
+    "one hour",
     "charttraxx",
     "prosource",
     "in the style of",
@@ -1609,6 +1630,90 @@ async fn music_artist_verified(client: &reqwest::Client, name: &str) -> bool {
     itunes_music_artist_verified(client, name, country).await
 }
 
+/// YouTube Music Related / Radio for one real playlist track.
+///
+/// Uses `yt-dlp` against `music.youtube.com/watch?v=…&list=RDAMVM…` (no YouTube
+/// Data API quota). Every returned item still passes the same official-audio,
+/// title, duration and blacklist filters as every other source.
+async fn gather_youtube_music_related(
+    state: &AppState,
+    artist: &str,
+    title: &str,
+    track_id: &str,
+    out: &mut Vec<Candidate>,
+) {
+    let _ = crate::ytdlp::ensure_binary(state, None).await;
+    let query = format!("{artist} - {title}");
+    let cache_key = format!("spotify::{}::{}", sanitize_id_part(artist), sanitize_id_part(title));
+    let video_id = if track_id.len() == 11 && track_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        track_id.to_string()
+    } else if let Ok(id) = crate::ytdlp::find_youtube_video_id(state, &cache_key, &query).await {
+        id
+    } else {
+        return;
+    };
+    if video_id.is_empty() { return; }
+
+    let url = format!("https://music.youtube.com/watch?v={video_id}&list=RDAMVM{video_id}");
+    let mut cmd = crate::ytdlp::ytdlp_command();
+    cmd.arg("--force-ipv4")
+        .arg("--no-warnings")
+        .arg("--no-check-certificates")
+        .arg("--socket-timeout").arg("5")
+        .arg("--flat-playlist")
+        .arg("--dump-single-json")
+        .arg("--skip-download")
+        .arg("--playlist-end").arg("30")
+        .arg(url);
+    crate::ytdlp::apply_cookies(&mut cmd, state);
+    let output = match tokio::time::timeout(Duration::from_secs(8), cmd.output()).await {
+        Ok(Ok(output)) if output.status.success() => output,
+        _ => return,
+    };
+    let Ok(json) = serde_json::from_slice::<Value>(&output.stdout) else { return };
+    let Some(entries) = json["entries"].as_array() else { return };
+
+    for entry in entries {
+        let id = entry["id"].as_str().unwrap_or("").trim();
+        if id.is_empty() || id == video_id { continue; }
+        let title = entry["title"].as_str().unwrap_or("").trim();
+        let raw_artist = entry["artist"].as_str()
+            .or_else(|| entry["channel"].as_str())
+            .or_else(|| entry["uploader"].as_str())
+            .unwrap_or("")
+            .trim();
+        let artist = raw_artist
+            .strip_suffix("- Topic")
+            .or_else(|| raw_artist.strip_suffix(" - Topic"))
+            .unwrap_or(raw_artist)
+            .trim();
+        if title.is_empty() || artist.is_empty() { continue; }
+        if !music_duration_ok(entry["duration"].as_f64().unwrap_or(0.0).max(0.0) as u32) { continue; }
+        if is_blacklisted_candidate(artist, title, "Все") { continue; }
+        let duration = entry["duration"].as_f64().unwrap_or(0.0).max(0.0) as u32;
+        let cover = entry["thumbnails"].as_array()
+            .and_then(|thumbs| thumbs.last())
+            .and_then(|thumb| thumb["url"].as_str())
+            .unwrap_or("")
+            .to_string();
+        let cover = if cover.is_empty() { format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg") } else { cover };
+        out.push(Candidate {
+            id: None,
+            artist: artist.to_string(),
+            title: title.to_string(),
+            album: entry["album"].as_str().unwrap_or("").to_string(),
+            cover,
+            duration,
+            bpm: 0.0,
+            gain: 0.0,
+            genre: String::new(),
+            rank: 800_000,
+            source: "ytmusic".into(),
+            kind: "related".into(),
+        });
+    }
+}
+
 async fn verified_music_artists(client: &reqwest::Client, artists: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -1621,7 +1726,21 @@ async fn verified_music_artists(client: &reqwest::Client, artists: &[String]) ->
     out
 }
 
-fn music_duration_ok(duration: u32) -> bool { (50..=480).contains(&duration) }
+fn music_duration_ok(duration: u32) -> bool { (60..=420).contains(&duration) }
+
+fn filter_unknown_only(state: &AppState, mut tracks: Vec<Track>) -> Vec<Track> {
+    let profile = load_profile(state);
+    let taste = collect_taste(state, &profile);
+    tracks.retain(|track| {
+        let key = norm_key(&track.artist, &track.title);
+        let ak = artist_key(&track.artist);
+        !taste.known_tracks.contains(&key)
+            && !taste.playlist_tracks.contains(&key)
+            && !taste.liked_tracks.contains(&key)
+            && !taste.known_artists.contains(&ak)
+    });
+    tracks
+}
 
 async fn gather_deezer_artists(
     client: &reqwest::Client,
@@ -1766,9 +1885,9 @@ fn filter_and_score(
         if !passes_popularity(&c) {
             continue;
         }
-        // My Wave is MUSIC ONLY. Reject Shorts / vlogs / streams / podcasts /
-        // challenges / interviews / films by title + artist + marker; require 50–480s.
-        if !(50..=480).contains(&c.duration) {
+        // My Wave is MUSIC ONLY. Reject video / live / lyric / clip / remix /
+        // slowed / nightcore / one-hour spam; require an official 60…420 s audio track.
+        if !music_duration_ok(c.duration) {
             continue;
         }
         if is_blacklisted_candidate(&c.artist, &c.title, &filters.language) {
@@ -1904,7 +2023,28 @@ fn take_default_kind(
     }
 }
 
-fn select_tracks(mut ranked: Vec<Candidate>, character: &str, want: usize) -> Vec<Candidate> {
+fn enforce_artist_gap_six(source: Vec<Candidate>) -> Vec<Candidate> {
+    let mut remaining = source;
+    let mut out: Vec<Candidate> = Vec::new();
+    while !remaining.is_empty() {
+        let mut recent: Vec<String> = out
+            .iter()
+            .rev()
+            .take(5)
+            .map(|candidate| artist_key(&candidate.artist))
+            .collect();
+        recent.reverse();
+        let picked_index = remaining.iter().position(|candidate| {
+            let key = artist_key(&candidate.artist);
+            key.is_empty() || !recent.contains(&key)
+        });
+        let Some(picked_index) = picked_index else { break };
+        out.push(remaining.remove(picked_index));
+    }
+    out
+}
+
+fn select_tracks_unspaced(mut ranked: Vec<Candidate>, character: &str, want: usize) -> Vec<Candidate> {
     let seed_artist = None::<String>; // reserved: artist cap below is uniform
     let _ = seed_artist;
 
@@ -2011,6 +2151,15 @@ fn select_tracks(mut ranked: Vec<Candidate>, character: &str, want: usize) -> Ve
     out
 }
 
+fn select_tracks(ranked: Vec<Candidate>, character: &str, want: usize) -> Vec<Candidate> {
+    let selected = select_tracks_unspaced(ranked, character, want);
+    let mut spaced = enforce_artist_gap_six(selected);
+    // Do not pad with conflicting artists; output remains shorter when no safe
+    // six-track spacing exists. `want` is an upper bound, not permission to repeat.
+    if spaced.len() > want { spaced.truncate(want); }
+    spaced
+}
+
 // ---- Public generation --------------------------------------------------
 
 fn cached_music_pool(state: &AppState) -> Vec<crate::models::Track> {
@@ -2061,7 +2210,7 @@ async fn music_local_fallback_tracks(state: &AppState, want: usize, skip: &HashS
         let verified_music = id.starts_with("spotify::") || verified_music_ids.contains(id);
         if !verified_music { continue; } // e.g. `LL`, non-Music category, uncheckable
         let key = norm_key(&t.artist, &t.title);
-        if skip.contains(&key) || !seen.insert(key) { continue; }
+        if skip.contains(&key) || skip.contains(id) || !seen.insert(key) { continue; }
         out.push(t.clone());
         if out.len() >= want { break; }
     }
@@ -2090,10 +2239,14 @@ pub async fn wave_local_seed(
     if let Some(entry) = read_wave_cache(&state).entries.get(&key).cloned() {
         if crate::state::now_unix() - entry.saved_at <= WAVE_CACHE_TTL_SECS {
             let tracks = cached_wave_tracks(entry.tracks, &filters.language, &skip);
+            let tracks = if filters.character == "Незнакомое" { filter_unknown_only(&state, tracks) } else { tracks };
             if !tracks.is_empty() { return Ok(tracks.into_iter().take(want).collect()); }
         }
     }
 
+    if filters.character == "Незнакомое" {
+        return Ok(Vec::new()); // never pad «Незнакомое» with known local tracks
+    }
     Ok(music_local_fallback_tracks(&state, want, &skip).await)
 }
 
@@ -2119,6 +2272,7 @@ pub async fn wave_generate(
     if let Some(entry) = read_wave_cache(&state).entries.get(&cache_key).cloned() {
         if crate::state::now_unix() - entry.saved_at <= WAVE_CACHE_TTL_SECS {
             let tracks = cached_wave_tracks(entry.tracks, &language, &supplied_excluded);
+            let tracks = if filters.character == "Незнакомое" { filter_unknown_only(&state, tracks) } else { tracks };
             if !tracks.is_empty() { return Ok(tracks.into_iter().take(want).collect()); }
         }
     }
@@ -2138,17 +2292,28 @@ pub async fn wave_generate(
     // Bounded discovery: a slow upstream must never hold «Моя волна» for
     // minutes. Whatever arrived within 2.5 s is kept, the rest is topped up
     // from charts + a guaranteed local library fallback below.
-    let _ = tokio::time::timeout(Duration::from_millis(2500), async {
+    let _ = tokio::time::timeout(Duration::from_millis(8000), async {
     let mut seed_artists: Vec<String> = Vec::new();
     if let Some(s) = &seed {
         let artist = primary_artist_name(&s.artist);
-        let artist_verified = !artist.is_empty() && music_artist_verified(&client, &artist).await;
-        if artist_verified { seed_artists.push(artist.clone()); } // never use blogger / non-music channel seeds
+        let artist_verified = !artist.is_empty() && s.kind != "track" && music_artist_verified(&client, &artist).await;
         let seed_country = if cyrillic(&artist) { "ru" } else { country };
-        if artist_verified && s.kind == "track" && !s.title.trim().is_empty() {
-            deezer_seed_track_candidates(&client, &artist, s.title.trim(), &mut pool).await;
-            pool.extend(itunes_artist_tracks(&client, &artist, seed_country, 25).await);
+        if s.kind == "track" && !s.title.trim().is_empty() {
+            // Five random playlist tracks -> YouTube Music Related / Radio.
+            gather_youtube_music_related(
+                &state,
+                &s.artist,
+                s.title.trim(),
+                s.track_id.trim(),
+                &mut pool,
+            ).await;
+            if artist_verified {
+                deezer_seed_track_candidates(&client, &artist, s.title.trim(), &mut pool).await;
+                pool.extend(itunes_artist_tracks(&client, &artist, seed_country, 25).await);
+            }
+            if artist_verified && !artist.is_empty() && !seed_artists.contains(&artist) { seed_artists.push(artist.clone()); }
         } else if artist_verified && s.kind == "artist" && !artist.is_empty() {
+            seed_artists.push(artist.clone()); // never use blogger / non-music channel seeds
             deezer_artist_candidates(&client, &artist, &mut pool, 12).await;
             pool.extend(itunes_artist_tracks(&client, &artist, seed_country, 25).await);
         }
@@ -2348,6 +2513,9 @@ pub async fn wave_generate(
     excluded.extend(recently_played_keys(&profile));
     excluded.extend(disliked_keys(&profile));
     excluded.extend(history.iter().cloned());
+    // «Моя волна»: never loop back into already liked tracks; liked entries are
+    // seeds for NEW recommendations, not replacements for fresh discovery.
+    excluded.extend(taste.liked_tracks.iter().cloned());
 
     // Hydrate Deezer BPM / gain / genre in background bounded batches before
     // hard filtering + mood scoring. Unknown metadata does not reject real music.
@@ -2401,8 +2569,9 @@ pub async fn wave_generate(
         .collect();
 
     // ---- Level 3: guaranteed local fallback (0 network requests) --------
-    if tracks.len() < 3 {
-        let mut skip: HashSet<String> = HashSet::new();
+    // «Незнакомое» must contain 0% known tracks; never pad it with local likes.
+    if tracks.len() < 3 && character != "Незнакомое" {
+        let mut skip: HashSet<String> = excluded.clone();
         for t in &tracks {
             skip.insert(norm_key(&t.artist, &t.title));
             skip.insert(norm_key(&primary_artist_name(&t.artist), &t.title));
@@ -2411,7 +2580,8 @@ pub async fn wave_generate(
         tracks.extend(local);
     }
 
-    let tracks = cached_wave_tracks(tracks, &language, &HashSet::new());
+    let tracks = cached_wave_tracks(tracks, &language, &excluded);
+    let tracks = if character == "Незнакомое" { filter_unknown_only(&state, tracks) } else { tracks };
     save_wave_cache(&state, cache_key, tracks.clone(), &language);
     Ok(tracks)
 }

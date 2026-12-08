@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
 import { ArrowLeft, Disc3, Play, Radio, UserRound, Waves } from "lucide-react";
 import { usePlayer } from "../state/PlayerContext";
@@ -156,6 +156,7 @@ export function ArtistView({ name }: { name: string }) {
   const [loading, setLoading] = useState(true);
   const [selectedAlbum, setSelectedAlbum] = useState<(AlbumItem & { tracks?: Track[] }) | null>(null);
   const [albumLoading, setAlbumLoading] = useState(false);
+  const albumControllerRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -224,6 +225,8 @@ export function ArtistView({ name }: { name: string }) {
     return () => { active = false; controller.abort(); };
   }, [cleanName]);
 
+  useEffect(() => () => { albumControllerRef.current?.abort(); }, []);
+
   const topTracks = top.map((t) => ({
     id: `spotify::${t.artist}::${t.title}`,
     title: t.title,
@@ -240,12 +243,16 @@ export function ArtistView({ name }: { name: string }) {
   };
 
   const openAlbum = async (a: AlbumItem) => {
+    albumControllerRef.current?.abort(); // cancel stale album request
+    const controller = new AbortController();
+    albumControllerRef.current = controller;
     setSelectedAlbum({ ...a });
     setAlbumLoading(true);
     try {
       if (a.key.startsWith("dz-album-")) {
         const id = a.key.replace("dz-album-", "");
-        const j = await fetchJson<AlbumTracks>(`https://api.deezer.com/album/${id}`, new AbortController().signal);
+        const j = await fetchJson<AlbumTracks>(`https://api.deezer.com/album/${id}`, controller.signal);
+        if (controller.signal.aborted) return;
         const tracks = j?.data ?? j?.tracks?.data ?? [];
         const mapped = tracks.map((x): Track => ({
           id: `spotify::${x.artist?.name ?? cleanName}::${x.title}`,
@@ -258,15 +265,19 @@ export function ArtistView({ name }: { name: string }) {
         setSelectedAlbum({ ...a, tracks: mapped });
       } else {
         // iTunes-альбом: берём треки из уже загруженного топа этой коллекции.
+        if (controller.signal.aborted) return;
         const tracks: Track[] = top
           .filter((t) => t.album === a.title)
           .map((t): Track => ({ id: `spotify::${t.artist}::${t.title}`, title: t.title, artist: t.artist, album: t.album, cover: t.cover, duration: t.duration }));
         setSelectedAlbum({ ...a, tracks });
       }
     } catch {
-      setSelectedAlbum({ ...a, tracks: [] });
+      if (!controller.signal.aborted) setSelectedAlbum({ ...a, tracks: [] });
     } finally {
-      setAlbumLoading(false);
+      if (albumControllerRef.current === controller) {
+        albumControllerRef.current = null;
+        setAlbumLoading(false);
+      }
     }
   };
 

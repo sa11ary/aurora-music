@@ -1,3 +1,5 @@
+export type ShuffleMode = "off" | "shuffle" | "smart";
+
 export interface Track {
   id: string;
   title: string;
@@ -9,6 +11,8 @@ export interface Track {
   playlistItemId?: string | null;
   /** «Умное перемешивание»: временная рекомендация (не сохраняется в плейлист). */
   isSmartShuffle?: boolean;
+  /** Queue source marker; Smart Shuffle recommendations use `smart_shuffle`. */
+  source?: "smart_shuffle" | string;
   /** All artists (incl. feats) from Deezer / Apple iTunes metadata, when known. */
   artists?: string[];
 }
@@ -38,6 +42,8 @@ export interface AuthStatus {
   channelTitle: string | null;
   clientId: string | null;
   clientSecretSet: boolean;
+  /** Optional official YouTube Data API v3 key is saved or supplied by env/.env. */
+  youtubeDataApiKeySet: boolean;
   ytDlpFound: boolean;
   cookiesSet: boolean;
   /** `cookies.txt` has a real YouTube session (SID / SAPISID / LOGIN_INFO). */

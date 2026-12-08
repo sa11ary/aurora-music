@@ -412,11 +412,8 @@ pub fn clean_track_title(raw: &str) -> String {
         }
     }
     s = out;
-    let lower = s.to_lowercase();
-    for marker in ["feat.", "ft.", "feat ", "ft ", "remastered", "radio edit", "single version", "explicit"] {
-        if let Some(pos) = lower.find(marker) { s.truncate(pos); break; } // recompute lower once; first marker wins
-    }
-    // recompute (break above only checks first `lower`; loop robustly)
+    // Choose the earliest marker in each pass; loop because truncation can
+    // expose no new markers, and remove markers in chronological title order.
     loop {
         let lower = s.to_lowercase(); let mut hit: Option<usize> = None;
         for marker in ["feat.", "ft.", "feat ", "ft ", "remastered", "radio edit", "single version", "explicit"] {
@@ -688,7 +685,7 @@ pub async fn resolve_query_stream(
     // music/duration-checked when it was stored, so no extra 12 s `--print-json`
     // round-trip before playback (this was the "вечный поиск треков" bottleneck).
     if let Some(vid) = find_search(state, cache_key, query) {
-        if let Some(p) = find_cached_audio(state, &vid) { return Ok(p); }
+        if let Some(p) = find_cached_audio(state, &vid) { touch(&p); return Ok(p); }
         if let Some(url) = stream_cache_get(state, &vid) { spawn_local_download(state, &vid); return Ok(crate::audio_proxy::proxied_or_direct(&url)); }
         if !is_stale_generation(generation) {
             if let Ok(url) = run_get_url(state, &watch_url(&vid)).await {
@@ -759,7 +756,7 @@ pub async fn resolve_fast_query(
 
     // Warm caches first (id already known / stream already extracted).
     if let Some(vid) = find_search(state, cache_key, query) {
-        if let Some(p) = find_cached_audio(state, &vid) { return Ok(p); }
+        if let Some(p) = find_cached_audio(state, &vid) { touch(&p); return Ok(p); }
         if let Some(url) = stream_cache_get(state, &vid) { spawn_local_download(state, &vid); return Ok(crate::audio_proxy::proxied_or_direct(&url)); }
     }
 
@@ -814,6 +811,10 @@ fn find_search(state: &AppState, cache_key: &str, query: &str) -> Option<String>
     let search = read_search_cache(state); let nkey = normalize_query(query); let akey = normalize_query(cache_key);
     if let Some(hit)=search.get(&nkey){ if !hit.is_empty(){return Some(hit.clone());} }
     if let Some(hit)=search.get(&akey){ if !hit.is_empty(){return Some(hit.clone());} }
+    let spotify_key = if cache_key.starts_with("spotify::") { normalize_query(cache_key) } else { normalize_query(&format!("spotify::{cache_key}")) };
+    if let Some(hit)=search.get(&spotify_key){ if !hit.is_empty(){return Some(hit.clone());} }
+    let artist_title_key = cache_key.strip_prefix("spotify::").unwrap_or(cache_key);
+    if artist_title_key != cache_key { if let Some(hit)=search.get(&normalize_query(artist_title_key)){ if !hit.is_empty(){return Some(hit.clone());} } }
     // legacy
     let legacy_path=app_data_of(state).join("spotify_to_youtube.json");
     if let Ok(raw)=std::fs::read_to_string(legacy_path){ if let Ok(legacy)=serde_json::from_str::<std::collections::HashMap<String,String>>(&raw){ if let Some(hit)=legacy.get(cache_key){ if !hit.is_empty(){return Some(hit.clone());} } } }
@@ -874,11 +875,10 @@ pub async fn find_youtube_video_id(state: &crate::state::AppState, cache_key: &s
     let mut legacy: std::collections::HashMap<String, String> = std::fs::read_to_string(&legacy_path).ok().and_then(|r| serde_json::from_str(&r).ok()).unwrap_or_default();
     if let Some(hit) = legacy.get(cache_key) { if !hit.is_empty() { return Ok(hit.clone()); } }
 
-    // search_cache.json: normalized "artist - title" -> youtube_video_id
+    // search_cache.json aliases: query / artist::title / spotify::artist::title.
     let nkey = normalize_query(query);
+    if let Some(hit) = find_search(state, cache_key, query) { return Ok(hit); }
     let mut search = read_search_cache(state);
-    if let Some(hit) = search.get(&nkey) { if !hit.is_empty() { return Ok(hit.clone()); } }
-    if let Some(hit) = search.get(&normalize_query(cache_key)) { if !hit.is_empty() { return Ok(hit.clone()); } }
 
     let _binary = ensure_binary(state, None).await.ok_or("YTDLP_MISSING")?;
 
@@ -896,8 +896,12 @@ pub async fn find_youtube_video_id(state: &crate::state::AppState, cache_key: &s
     if id.is_empty() { return Err(format!("Не найдено на YouTube: {query}")); }
 
     // write search_cache.json (normalized query -> id) + legacy spotify_to_youtube.json
+    let spotify_key = if cache_key.starts_with("spotify::") { normalize_query(cache_key) } else { normalize_query(&format!("spotify::{cache_key}")) };
+    let artist_title_key = cache_key.strip_prefix("spotify::").unwrap_or(cache_key);
     search.insert(nkey, id.clone());
     search.insert(normalize_query(cache_key), id.clone());
+    search.insert(normalize_query(artist_title_key), id.clone());
+    search.insert(spotify_key, id.clone());
     write_search_cache(state, &search);
     legacy.insert(cache_key.to_string(), id.clone());
     if let Ok(json) = serde_json::to_string(&legacy) { let _ = std::fs::write(&legacy_path, json); }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { motion } from "framer-motion";
 import { Clock3, Play, RefreshCw, Shuffle, Stethoscope } from "lucide-react";
 import { usePlayer } from "../state/PlayerContext";
@@ -13,6 +13,8 @@ interface CollectionViewProps {
   title: string;
   description?: string;
   cover?: string;
+  /** Current playlist id for Smart Shuffle quick-save recommendations. */
+  sourceId?: string | null;
   tracks: Track[];
   loading?: boolean;
   error?: string | null;
@@ -31,6 +33,7 @@ export function CollectionView({
   title,
   description,
   cover,
+  sourceId = null,
   tracks,
   loading = false,
   error,
@@ -57,25 +60,29 @@ export function CollectionView({
       toast.push("Здесь пока нет треков.", "info");
       return;
     }
-    player.playFrom(tracks, 0, shuffle);
+    player.playFrom(tracks, 0, shuffle, sourceId);
   };
 
+  const currentTrackId = player.track?.id ?? null;
+  const isPlaying = player.isPlaying;
+  const playFrom = player.playFrom;
+  const toggle = player.toggle;
   const renderRow = useCallback(
     (track: Track, index: number) => (
       <TrackRow
         track={track}
         index={index}
-        active={player.track?.id === track.id}
-        playing={player.isPlaying}
+        active={currentTrackId === track.id}
+        playing={isPlaying}
         onPlay={() => {
-          if (player.track?.id === track.id) player.toggle();
-          else player.playFrom(tracks, index);
+          if (currentTrackId === track.id) toggle();
+          else playFrom(tracks, index, false, sourceId);
         }}
         removable={removable}
         onRemove={() => onRemove?.(track)}
       />
     ),
-    [player, tracks],
+    [currentTrackId, isPlaying, onRemove, playFrom, removable, sourceId, toggle, tracks],
   );
 
   return (
@@ -90,7 +97,7 @@ export function CollectionView({
               src={cover}
               alt=""
               draggable={false}
-              className="absolute inset-0 h-full w-full scale-110 object-cover opacity-[0.24] blur-[80px]"
+              className="absolute inset-0 h-full w-full scale-110 object-cover opacity-[0.24] blur-[32px]"
             />
           ) : (
             <div className="absolute inset-0 bg-gradient-to-b from-white/[0.04] to-transparent" />
@@ -183,12 +190,12 @@ export function CollectionView({
                 whileTap={{ scale: 0.95 }}
                 onClick={() => start(true)}
                 disabled={loading}
-                aria-pressed={player.shuffle}
-                className={player.shuffle
+                aria-pressed={player.shuffleMode === "shuffle"}
+                className={player.shuffleMode === "shuffle"
                   ? "flex h-11 items-center gap-2 rounded-full border border-[#ff6f8d]/45 bg-[#ff6f8d]/[0.16] px-5 text-[13px] font-medium text-[#ff8fa6] shadow-[0_10px_26px_-14px_rgba(255,111,141,0.55)] disabled:opacity-50"
                   : "flex h-11 items-center gap-2 rounded-full border border-white/15 bg-white/[0.05] px-5 text-[13px] font-medium text-white/85 disabled:opacity-50"}
               >
-                <Shuffle className={player.shuffle ? "h-3.5 w-3.5 text-[#ff6f8d]" : "h-3.5 w-3.5"} />
+                <Shuffle className={player.shuffleMode === "shuffle" ? "h-3.5 w-3.5 text-[#ff6f8d]" : "h-3.5 w-3.5"} />
                 Перемешать
               </motion.button>
               {onDoctor && (
@@ -304,7 +311,7 @@ const VIRTUAL_THRESHOLD = 120;
 const ROW_HEIGHT = 58;
 const OVERSCAN = 8;
 
-function VirtualizedTracks({
+const VirtualizedTracks = memo(function VirtualizedTracks({
   tracks,
   scrollParentRef,
   renderRow,
@@ -376,4 +383,4 @@ function VirtualizedTracks({
       {visible}
     </div>
   );
-}
+});

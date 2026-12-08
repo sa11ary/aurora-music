@@ -1,7 +1,10 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api, errorMessage } from "../lib/api";
-import { usePlayer, usePlayerProgress } from "./PlayerContext";
+import { usePlayer } from "./PlayerContext";
 import { useToast } from "./ToastContext";
+import { filterWavePlayed, readWavePlayedIds, rememberWavePlayed, wavePlayedExclusions, WAVE_PLAYED_IDS_MAX } from "../lib/wavePlayedIds";
+import { enforceArtistGapSix, isAllowedAudioTrack, isBlockedAudioTitle, normalizedArtistName } from "../lib/musicFilters";
+import { fisherYatesShuffle } from "../lib/smartShuffle";
 import type { Track } from "../types";
 import type { WaveFilters, WaveSeed } from "../lib/api";
 
@@ -50,7 +53,6 @@ const WaveContext = createContext<WaveContextValue | null>(null);
 
 export function WaveProvider({ children }: { children: ReactNode }) {
   const player = usePlayer();
-  const progressValue = usePlayerProgress();
   const toast = useToast();
   const toastRef = useRef(toast.push); toastRef.current = toast.push;
 
@@ -83,13 +85,33 @@ export function WaveProvider({ children }: { children: ReactNode }) {
 
   const appendQueue = player.appendQueue;
 
+  const cleanWaveTracks = useCallback((tracks: Track[]): Track[] => {
+    let result = (Array.isArray(tracks) ? tracks : [])
+      .filter((track): track is Track => Boolean(track?.artist && track.title))
+      .filter(isAllowedAudioTrack)
+      .filter((track) => !isBlockedAudioTitle(track.artist, track.title))
+      .filter((track) => !readWavePlayedIds().includes(track.id))
+      .filter((track) => !track.isSmartShuffle || track.source === "smart_shuffle");
+    result = filterWavePlayed(result);
+    const seen = new Set<string>();
+    result = result.filter((track) => {
+      const k = track.id || trackKey(track);
+      if (seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    });
+    return enforceArtistGapSix(result);
+  }, []);
+
   const requestRecommendations = useCallback(async (seed: WaveSeed | null, count: number, extraExclude: string[] = []): Promise<Track[]> => {
     const existing = player.queue.map(trackKey);
+    const existingIds = player.queue.map((track) => track.id);
     const current = player.track ? [trackKey(player.track)] : [];
-    const exclude = [...existing, ...current, ...extraExclude];
-    try { return await api.waveGenerate(filtersRef.current, seed, count, exclude); }
+    const currentIds = player.track ? [player.track.id] : [];
+    const exclude = [...existing, ...existingIds, ...current, ...currentIds, ...wavePlayedExclusions(), ...extraExclude];
+    try { return cleanWaveTracks(await api.waveGenerate(filtersRef.current, seed, count, exclude)); }
     catch { return []; }
-  }, [player.queue, player.track]);
+  }, [cleanWaveTracks, player.queue, player.track]);
 
   const rebuildSkipped = useCallback(async () => {
     if (!runningRef.current) return;
@@ -113,17 +135,21 @@ export function WaveProvider({ children }: { children: ReactNode }) {
     const filtersSnapshot = filtersRef.current;
     const seedSnapshot = seedRef.current;
     try {
-      const existing = new Set(player.queue.map(trackKey));
-      const exclude = [...existing];
+      const existingKeys = new Set(player.queue.map(trackKey));
+      const existingIds = new Set(player.queue.map((track) => track.id));
+      if (player.track) { existingKeys.add(trackKey(player.track)); existingIds.add(player.track.id); }
+      const exclude = [...existingKeys, ...existingIds, ...wavePlayedExclusions()];
       const more = await api.waveGenerate(filtersSnapshot, seedSnapshot, 20, exclude);
       if (!runningRef.current || waveRequestRef.current !== requestId) return; // stale filter / request
-      const fresh = (Array.isArray(more) ? more : []).filter((t) => !existing.has(trackKey(t)));
-      if (fresh.length > 0) {
-        appendQueue(fresh); // append-only; currently playing + already-heard tracks are untouched
-      }
+      const candidates = cleanWaveTracks(Array.isArray(more) ? more : []).filter((track) =>
+        !existingKeys.has(trackKey(track)) && !existingIds.has(track.id),
+      );
+      const priorArtists = [...(player.track ? [player.track.artist] : []), ...player.queue.map((track) => track.artist)];
+      const fresh = enforceArtistGapSix(candidates, priorArtists).filter((track) => !readWavePlayedIds().includes(track.id));
+      if (fresh.length > 0) appendQueue(fresh); // append-only; currently playing + already-heard tracks are untouched
     } catch { /* keep playing; next trigger retries */ }
     finally { loadingMoreRef.current = false; setLoadingMore(false); }
-  }, [appendQueue, player.queue]);
+  }, [appendQueue, cleanWaveTracks, player.queue, player.track]);
 
   const ensureMoreRef = useRef(ensureMore); ensureMoreRef.current = ensureMore;
   useEffect(() => {
@@ -137,21 +163,19 @@ export function WaveProvider({ children }: { children: ReactNode }) {
     return () => window.removeEventListener("aurora:wave-skip", onSkip);
   }, [rebuildSkipped]);
 
-  // append + prefetch when 15 seconds remain OR at last queued track
-  const { progress, duration } = progressValue;
+  // Append + prefetch when 15 seconds remain OR at last queued track. Player
+  // calls this event; Wave itself does not subscribe to per-tick progress.
   useEffect(() => {
-    if (!running || !player.isPlaying) return;
-    const remaining = duration > 0 ? duration - progress : Infinity;
-    const nearEnd = duration > 0 && remaining <= 15;
-    const atLast = player.queue.length > 0 && player.index >= player.queue.length - 1;
-    if (nearEnd || atLast) void ensureMore();
-  }, [running, player.isPlaying, progress, duration, player.index, player.queue.length, ensureMore]);
+    player.setOnTrackEndCheck(() => { if (runningRef.current) void ensureMoreRef.current(); });
+    return () => player.setOnTrackEndCheck(null);
+  }, [player]);
 
   // record recently played (drives taste + exclusion)
   const lastRecordedRef = useRef<string | null>(null);
   useEffect(() => {
     const t: Track | null = player.track; if (!t || !running) return;
     const k = trackKey(t); if (lastRecordedRef.current === k) return; lastRecordedRef.current = k;
+    rememberWavePlayed(t); // last 300 played + skipped, localStorage `wavePlayedIds`
     void api.waveRecord(t.artist, t.title, "play", t.id).then(refreshRecent).catch(() => undefined);
   }, [player.track, running, refreshRecent]);
 
@@ -184,19 +208,75 @@ export function WaveProvider({ children }: { children: ReactNode }) {
     }, 6500);
 
     const known = new Set<string>();
-    if (currentlyPlaying) known.add(trackKey(currentlyPlaying)); // never remove what's sounding
+    const knownIds = new Set<string>();
+    if (currentlyPlaying) { known.add(trackKey(currentlyPlaying)); knownIds.add(currentlyPlaying.id); } // never remove what's sounding
     if (wasRunning && player.index > 0) {
-      player.queue.slice(0, player.index).forEach((t) => { if (t?.artist && t?.title) known.add(trackKey(t)); });
+      player.queue.slice(0, player.index).forEach((t) => { if (t?.artist && t?.title) known.add(trackKey(t)); if (t?.id) knownIds.add(t.id); });
     }
 
-    const generate = () => api
-      .waveGenerate(filtersRef.current, s, 24, [...known])
-      .catch(() => [] as Track[]);
+    const pickWaveSeeds = async (): Promise<WaveSeed[]> => {
+      if (s) return [s]; // explicit track/artist requests stay explicit
+      const pool: { artist: string; title: string }[] = [];
+      try {
+        const profile = await api.waveProfile();
+        pool.push(...(profile.likedTracks ?? []));
+        pool.push(...(profile.recentlyPlayed ?? []));
+      } catch { /* history unavailable */ }
+      try {
+        const events = await api.listeningEvents();
+        pool.push(...events.filter((event) => event.artist && event.title));
+      } catch { /* history unavailable */ }
+      // Recover track-shaped localStorage history (`spotify::artist::title`) as seeds too.
+      for (const id of readWavePlayedIds().slice(-100)) {
+        if (!id.startsWith("spotify::")) continue;
+        const rest = id.slice("spotify::".length);
+        const split = rest.indexOf("::");
+        if (split > 0) pool.push({ artist: rest.slice(0, split), title: rest.slice(split + 2) });
+      }
+      const seen = new Set<string>();
+      const unique = pool.filter((item) => {
+        if (!item.artist?.trim() || !item.title?.trim()) return false;
+        const key = trackKey(item);
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+      // Fisher–Yates over ALL liked + history entries; never just the first N.
+      return fisherYatesShuffle(unique).slice(0, 5).map((item): WaveSeed => ({
+        kind: "track",
+        artist: item.artist,
+        title: item.title,
+        trackId: "",
+      }));
+    };
+
+    const generate = async (): Promise<Track[]> => {
+      const exclude = [...known, ...knownIds, ...wavePlayedExclusions()];
+      const seeds = await pickWaveSeeds();
+      const count = 24;
+      if (seeds.length === 0) {
+        return api.waveGenerate(filtersRef.current, null, count, exclude).catch(() => [] as Track[]);
+      }
+      const perSeed = Math.max(1, Math.ceil(count / seeds.length));
+      const batches = await Promise.all(seeds.map((seed) =>
+        api.waveGenerate(filtersRef.current, seed, perSeed, exclude).catch(() => [] as Track[]),
+      ));
+      const merged = cleanWaveTracks(fisherYatesShuffle(batches.flat()))
+        .filter((track) => !known.has(trackKey(track)) && !knownIds.has(track.id) && !readWavePlayedIds().includes(track.id));
+      const spaced = enforceArtistGapSix(merged);
+      return spaced.slice(0, count);
+    };
+
     const deliver = (raw: Track[]): Track[] => {
-      const list = (Array.isArray(raw) ? raw : []).filter((t) => t?.artist && t?.title);
+      const generated = Array.isArray(raw) ? raw : [];
+      let list = cleanWaveTracks(generated)
+        .filter((track) => track?.artist && track.title)
+        .filter((track) => !known.has(trackKey(track)) && !knownIds.has(track.id));
       if (list.length === 0) return [];
+      const priorArtists = currentlyPlaying ? [currentlyPlaying.artist, ...player.queue.map((track) => track.artist)] : player.queue.map((track) => track.artist);
+      list = enforceArtistGapSix(list, priorArtists);
       if (wasRunning) player.replaceRemainingQueue(list); else player.playFrom(list, 0);
-      list.forEach((t) => known.add(trackKey(t)));
+      list.forEach((track) => { known.add(trackKey(track)); knownIds.add(track.id); });
       adjustingRef.current = false; setAdjusting(false);
       return list;
     };
@@ -205,7 +285,7 @@ export function WaveProvider({ children }: { children: ReactNode }) {
     // library; full network recommendations are appended in background.
     let startedFromCache = false;
     try {
-      const local = await api.waveLocalSeed(12, [...known], filtersRef.current, s);
+      const local = await api.waveLocalSeed(12, [...known, ...knownIds, ...wavePlayedExclusions()], filtersRef.current, s);
       if (!isCurrent()) return;
       const list = deliver(Array.isArray(local) ? local : []);
       startedFromCache = list.length > 0;
@@ -214,9 +294,9 @@ export function WaveProvider({ children }: { children: ReactNode }) {
     if (startedFromCache) {
       void generate().then((more) => {
         if (!isCurrent()) return;
-        const fresh = (Array.isArray(more) ? more : [])
-          .filter((t) => t?.artist && t?.title && !known.has(trackKey(t)));
-        fresh.forEach((t) => known.add(trackKey(t)));
+        const fresh = cleanWaveTracks(Array.isArray(more) ? more : [])
+          .filter((track) => track?.artist && track.title && !known.has(trackKey(track)) && !knownIds.has(track.id));
+        fresh.forEach((track) => { known.add(trackKey(track)); knownIds.add(track.id); });
         if (fresh.length > 0) player.appendQueue(fresh); // APPEND only, never rewrite queue[0]
         window.clearTimeout(failsafe);
         adjustingRef.current = false; setAdjusting(false);

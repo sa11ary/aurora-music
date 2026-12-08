@@ -112,6 +112,7 @@ export function PlaylistView({ playlistId }: { playlistId: string }) {
       title={playlist?.title ?? "Плейлист"}
       description={playlist?.description}
       cover={playlist?.cover ?? playableTracks[0]?.cover}
+      sourceId={platform === "spotify" ? null : playlistId}
       tracks={playableTracks}
       loading={loading}
       error={error}

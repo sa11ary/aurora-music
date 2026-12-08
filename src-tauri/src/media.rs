@@ -82,7 +82,7 @@ pub fn spawn(app: AppHandle, hwnd: *mut c_void) -> Option<Sender<MediaCmd>> {
             }
 
             let mut playing = false;
-            let mut position: u64;
+            let mut position: u64 = 0;
 
             for command in rx {
                 match command {
@@ -137,6 +137,7 @@ pub fn spawn(app: AppHandle, hwnd: *mut c_void) -> Option<Sender<MediaCmd>> {
                     }
                     MediaCmd::Stop => {
                         playing = false;
+                        position = 0;
                         let _ = controls.set_playback(MediaPlayback::Stopped);
                     }
                 }

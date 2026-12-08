@@ -36,6 +36,8 @@ impl Default for EqualizerSettings {
 pub struct AppConfig {
     pub client_id: Option<String>,
     pub client_secret: Option<String>,
+    /// Optional official YouTube Data API v3 key; playback remains keyless via yt-dlp.
+    pub youtube_data_api_key: Option<String>,
     pub tokens: Option<Tokens>,
     pub cookies_path: Option<String>,
     pub channel_title: Option<String>,
@@ -84,6 +86,7 @@ pub struct AuthStatus {
     pub channel_title: Option<String>,
     pub client_id: Option<String>,
     pub client_secret_set: bool,
+    pub youtube_data_api_key_set: bool,
     pub yt_dlp_found: bool,
     pub cookies_set: bool,
     /// `cookies.txt` exists and contains a real YouTube session (SID / SAPISID / LOGIN_INFO).
@@ -249,6 +252,7 @@ impl AppState {
             channel_title: cfg.channel_title.clone(),
             client_id: cfg.client_id.clone(),
             client_secret_set: cfg.client_secret.is_some(),
+            youtube_data_api_key_set: crate::youtube_quota::key_set(self),
             yt_dlp_found: self.yt_dlp.lock().unwrap().is_some(),
             cookies_set: cookies_path.is_some(),
             youtube_authorized,
@@ -394,6 +398,17 @@ pub fn load_config(path: &Path, auth_path: &Path) -> AppConfig {
                 expires_at: auth.expires_at.unwrap_or(0),
                 scope: auth.scope,
             });
+        }
+    }
+    // Pick up an existing official API key from process env or project `.env`.
+    if cfg.youtube_data_api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none() {
+        // `youtube_quota::api_key` checks env/.env; only copy process env into
+        // config memory here so `snapshot_config` callers see it too.
+        for name in ["YOUTUBE_DATA_API_KEY", "YOUTUBE_DATA_API_V3_KEY", "YOUTUBE_API_KEY", "GOOGLE_API_KEY", "VITE_YOUTUBE_DATA_API_KEY", "VITE_YOUTUBE_API_KEY"] {
+            if let Ok(value) = std::env::var(name) {
+                let trimmed = value.trim();
+                if !trimmed.is_empty() { cfg.youtube_data_api_key = Some(trimmed.to_string()); break; }
+            }
         }
     }
     cfg

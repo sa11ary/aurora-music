@@ -102,7 +102,7 @@ export function MyWaveView() {
             </motion.button>
 
             <div className="pointer-events-auto mt-4 flex max-w-[420px] items-center gap-3">
-              {track?.cover ? <Cover src={track.cover} trackId={track.id} alt={track.title} className="h-11 w-11 shrink-0" rounded="rounded-lg" /> : null}
+              {track ? <Cover src={track.cover} trackId={track.id} alt={track.title} artist={track.artist} title={track.title} className="h-11 w-11 shrink-0" rounded="rounded-lg" /> : null}
               <div className="min-w-0 text-left">
                 <div className="truncate text-[15px] font-semibold text-white">{track?.title ?? "Моя волна"}</div>
                 <div className="truncate text-[12.5px] text-white/55">{track ? <WaveArtists track={track} /> : "Нажмите Play, чтобы запустить поток"}</div>

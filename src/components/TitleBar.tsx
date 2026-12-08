@@ -1,10 +1,18 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { motion } from "framer-motion";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Minus, Square, X } from "lucide-react";
 
 export function TitleBar() {
   const [maximized, setMaximized] = useState(false);
+
+  useEffect(() => {
+    let disposed = false;
+    try {
+      void getCurrentWindow().isMaximized().then((value) => { if (!disposed) setMaximized(value); }).catch(() => undefined);
+    } catch { /* previewing outside Tauri */ }
+    return () => { disposed = true; };
+  }, []);
 
   const handleToggle = async () => {
     try {

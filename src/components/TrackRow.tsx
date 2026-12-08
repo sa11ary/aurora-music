@@ -1,6 +1,7 @@
 import clsx from "clsx";
 import { motion } from "framer-motion";
 import { ListStart, Pause, Play, Plus, Trash2 } from "lucide-react";
+import { api } from "../lib/api";
 import { usePlayer } from "../state/PlayerContext";
 import { useWave } from "../state/WaveContext";
 import { memo, useEffect, useRef, useState } from "react";
@@ -29,10 +30,9 @@ function AlbumCell({ track }: { track: Track }) {
   const ref = useRef<HTMLSpanElement>(null); const [album, setAlbum] = useState(track.album?.trim() || "");
   useEffect(() => { let active=true; if (album || !track.artist || !track.title || track.title==="Deleted video" || track.title==="Private video") return; const el=ref.current; if(!el) return;
     const artist = primaryArtist(track.artist, track.title);
-    const observer=new IntersectionObserver((entries)=>{ if(!entries.some(e=>e.isIntersecting)) return; observer.disconnect(); void apiAlbumForTrack(artist,track.title).then((v)=>{if(active&&v)setAlbum(v);}).catch(()=>undefined); },{rootMargin:"200px"}); observer.observe(el); return()=>{active=false;observer.disconnect();}; }, [album,track.artist,track.title]);
+    const observer=new IntersectionObserver((entries)=>{ if(!entries.some(e=>e.isIntersecting)) return; observer.disconnect(); void api.albumForTrack(artist,track.title).then((v)=>{if(active&&v)setAlbum(v);}).catch(()=>undefined); },{rootMargin:"200px"}); observer.observe(el); return()=>{active=false;observer.disconnect();}; }, [album,track.artist,track.title]);
   return <span ref={ref} className="block truncate text-left" title={album}>{album}</span>;
 }
-async function apiAlbumForTrack(artist:string,title:string):Promise<string>{ const { api }=await import("../lib/api"); return api.albumForTrack(artist,title); }
 
 function TrackRowBase({
   track,

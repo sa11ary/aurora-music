@@ -20,17 +20,18 @@ import {
   buildSmartQueue,
   fetchSmartRecommendations,
   loadSmartTaste,
-  pickSmartSeeds,
+  pickSmartSeedTracks,
   scheduleSmartTail,
   smartTrackKey,
   fisherYatesShuffle,
 } from "../lib/smartShuffle";
 import { useEqualizer } from "../lib/useEqualizer";
+import { rememberWavePlayed } from "../lib/wavePlayedIds";
 import { useToast } from "./ToastContext";
-import type { RGB, Track } from "../types";
+import type { RGB, ShuffleMode, Track } from "../types";
 
 export type RepeatMode = "off" | "all" | "one";
-export type ShuffleMode = "off" | "normal" | "smart";
+export type { ShuffleMode };
 
 function isHttpUrl(s: string): boolean { return /^https?:\/\//i.test(s); }
 
@@ -50,6 +51,7 @@ function artistMatchesAny(artist: string, title: string, keys: string[]): boolea
 function trackKey(t: { artist: string; title: string }): string { return `${t.artist}::${t.title}`.toLowerCase().trim(); }
 
 function notifyWaveSkip(t: Track): void {
+  rememberWavePlayed(t);
   void api.waveRecord(t.artist, t.title, "skip", t.id).catch(() => undefined);
   window.dispatchEvent(new CustomEvent<Track>("aurora:wave-skip", { detail: t }));
 }
@@ -125,7 +127,7 @@ interface PlayerContextValue {
   setMuted: (muted: boolean) => void;
   palette: RGB[];
   isQueueOpen: boolean;
-  playFrom: (queue: Track[], index: number, shuffleStart?: boolean) => void;
+  playFrom: (queue: Track[], index: number, shuffleStart?: boolean, sourceId?: string | null) => void;
   playTrack: (track: Track, queue?: Track[]) => void;
   toggle: () => void;
   next: (crossfadeSecs?: number) => void;
@@ -143,6 +145,8 @@ interface PlayerContextValue {
   appendQueue: (tracks: Track[]) => void;
   /** Remove a queue entry by index; if it's current, advance to the next. */
   removeFromQueue: (index: number) => void;
+  /** Playlist/source currently playing; used by Smart Shuffle «save rec». */
+  currentPlaylistId: string | null;
   /** «Моя волна» infinite-stream mode. */
   setWaveMode: (on: boolean) => void;
   /** Remove current + remaining tracks by artist; insert replacements at current position and advance. */
@@ -157,6 +161,8 @@ interface PlayerContextValue {
   addNextTracks: (tracks: Track[]) => number;
   /** Register a callback invoked when the wave needs more tracks appended. */
   setWaveMore: (handler: (() => void) | null) => void;
+  /** Register a cheap pre-end check; avoids subscribing Wave to progress ticks. */
+  setOnTrackEndCheck: (handler: (() => void) | null) => void;
 }
 
 interface ProgressValue {
@@ -224,7 +230,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const smartTopUpAtRef = useRef(0);
   const smartTopUpBusyRef = useRef(false);
   const smartTopUpRef = useRef<() => void>(() => {});
-  const smartRestartRef = useRef<() => void>(() => {});
+  const smartRestartRef = useRef<(opts?: { fromHeader?: boolean }) => void>(() => {});
 
   const [track, setTrackState] = useState<Track | null>(null);
   const trackRef = useRef<Track | null>(null);
@@ -308,7 +314,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   );
   const shuffleRef = useRef(shuffle);
   shuffleRef.current = shuffle;
-  const [shuffleMode, setShuffleModeState] = useState<ShuffleMode>(() => { const m=localStorage.getItem("aurora.shuffleMode"); return m==="normal"||m==="smart"||m==="off" ? m : (shuffle?"normal":"off"); });
+  const [shuffleMode, setShuffleModeState] = useState<ShuffleMode>(() => {
+    const stored=localStorage.getItem("aurora.shuffleMode");
+    const migrated=stored==="normal" ? "shuffle" : stored; // migrate pre-3-mode saves
+    return migrated==="shuffle"||migrated==="smart"||migrated==="off" ? migrated : (shuffle?"shuffle":"off");
+  });
   const shuffleModeRef = useRef(shuffleMode); shuffleModeRef.current=shuffleMode;
 
   const [repeat, setRepeatState] = useState<RepeatMode>(readStoredRepeat);
@@ -326,10 +336,17 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const [isQueueOpen, setQueueOpen] = useState(false);
+  const [currentPlaylistId, setCurrentPlaylistIdState] = useState<string | null>(null);
+  const currentPlaylistIdRef = useRef<string | null>(null);
+  const setCurrentPlaylistId = useCallback((value: string | null) => {
+    currentPlaylistIdRef.current = value;
+    setCurrentPlaylistIdState(value);
+  }, []);
 
   // «Моя волна» infinite-stream mode.
   const waveModeRef = useRef(false);
   const waveMoreRef = useRef<(() => void) | null>(null);
+  const onTrackEndCheckRef = useRef<(() => void) | null>(null);
 
   const endedRef = useRef<() => void>(() => {});
   const nextRef = useRef<(crossfadeSecs?: number) => void>(() => {});
@@ -635,47 +652,57 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   );
 
   const playFrom = useCallback(
-    (nextQueue: Track[], startIndex: number, shuffleStart = false) => {
-      if (nextQueue.length === 0) return;
+    (nextQueue: Track[], startIndex: number, shuffleStart = false, sourceId?: string | null) => {
+      const source = nextQueue.slice();
+      if (source.length === 0) return;
       // New source click: stop the OLD playlist immediately (before any await),
       // so a track from the previous playlist can never keep playing.
       prepareNewPlayback();
       playHistoryRef.current = []; // a new source queue starts a fresh back-history
+      setCurrentPlaylistId(sourceId ?? null);
       // Keep the original order so Shuffle can be turned off later.
-      originalQueueRef.current = nextQueue.slice();
-      let working = nextQueue.slice();
+      originalQueueRef.current = source.slice();
+      let working = source.slice();
       let target = Math.max(0, Math.min(startIndex, working.length - 1));
-      // Smart Shuffle applies its own full Fisher–Yates rebuild in `smartRestart`.
-      const shuffle = (shuffleStart || shuffleRef.current) && shuffleModeRef.current !== "smart";
+      const mode = shuffleModeRef.current;
+      const shuffle = (shuffleStart || shuffleRef.current) && mode !== "smart";
       if (shuffleStart) {
         setShuffleState(true);
         shuffleRef.current = true;
+        const nextMode: ShuffleMode = shuffleModeRef.current === "smart" ? "smart" : "shuffle";
+        shuffleModeRef.current = nextMode;
+        setShuffleModeState(nextMode);
         localStorage.setItem("aurora.shuffle", "1");
+        localStorage.setItem("aurora.shuffleMode", nextMode);
       }
-      if (shuffle && working.length > 1) {
-        // Fisher-Yates: build a fresh shuffled queue; every order equally likely; no repeats.
-        if (shuffleStart) {
-          // Clicking "Перемешать": shuffle the WHOLE list fairly, start the first track.
+      if (shuffleStart && working.length > 1) {
+        if (mode === "smart") {
+          // Smart Shuffle performs its own full Fisher–Yates + 3:1 rebuild.
+        } else {
+          // «Перемешать»: shuffle the WHOLE list, including element 0; start at shuffled[0].
           working = fisherYates(working);
           target = 0;
-        } else {
-          // Shuffle already active: keep the chosen track first, shuffle the rest.
-          const chosen = working[target];
-          const rest = working.filter((_, index) => index !== target);
-          working = [chosen, ...fisherYates(rest)];
-          target = 0;
         }
+      } else if (shuffle && working.length > 1) {
+        // Shuffle already active: keep the chosen track first, shuffle the rest.
+        const chosen = working[target];
+        const rest = working.filter((_, index) => index !== target);
+        working = [chosen, ...fisherYates(rest)];
+        target = 0;
+      }
+      if (mode === "smart" && shuffleStart && working.length > 1) {
+        // Full random starting track; `enableSmartShuffle` keeps it first + rebuilds 3:1.
+        working = fisherYates(working);
+        target = 0;
       }
       setQueue(working);
       setIndex(target);
       void loadAndPlay(working[target]);
-      // Smart Shuffle is still on: rebuild this new playlist around its current
-      // track (and fetch fresh recommendations) without interrupting playback.
-      if (shuffleModeRef.current === "smart") {
-        window.setTimeout(() => smartRestartRef.current(), 0);
+      if (mode === "smart") {
+        window.setTimeout(() => smartRestartRef.current({ fromHeader: shuffleStart }), 0);
       }
     },
-    [loadAndPlay, prepareNewPlayback, setIndex, setQueue],
+    [loadAndPlay, prepareNewPlayback, setCurrentPlaylistId, setIndex, setQueue],
   );
 
   const playTrack = useCallback(
@@ -809,23 +836,34 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const toggleMuteRef = useRef(toggleMute); toggleMuteRef.current=toggleMute;
   useEffect(()=>{ void api.getVolumeState().then((s)=>{ if(s.lastVolume>0){lastVolumeRef.current=s.lastVolume;setLastVolumeState(s.lastVolume);localStorage.setItem("aurora.lastVolume",String(s.lastVolume));} }).catch(()=>undefined); },[]);
 
-  // Turn Shuffle ON: build a Fisher-Yates shuffled queue from the original order,
-  // keep the currently playing track first so music is not interrupted.
+  // Turn Shuffle ON during ordinary playback: currently sounding track stays at
+  // position 0; EVERY other source track is Fisher–Yates shuffled behind it.
   const enableShuffle = useCallback(() => {
-    const original = (originalQueueRef.current.length > 0 ? originalQueueRef.current : queueRef.current)
-      .filter((t) => !t.isSmartShuffle)
-      .slice();
-    originalQueueRef.current = original;
-    if (original.length <= 1) return;
-    const currentId = trackRef.current?.id;
-    const shuffled = fisherYates(original);
-    if (currentId) {
-      const idx = shuffled.findIndex((item) => item.id === currentId);
-      if (idx > 0) {
-        const tmp = shuffled[0];
-        shuffled[0] = shuffled[idx];
-        shuffled[idx] = tmp;
-      }
+    const currentlyPlaying = trackRef.current;
+    const currentId = currentlyPlaying?.id ?? null;
+    const saved = originalQueueRef.current.filter((t) => !t.isSmartShuffle);
+    const live = queueRef.current.filter((t) => !t.isSmartShuffle);
+    const savedHasCurrent = currentId ? saved.some((item) => item.id === currentId) : false;
+    const liveHasCurrent = currentId ? live.some((item) => item.id === currentId) : false;
+    let original: Track[];
+    if (savedHasCurrent) original = saved.slice();
+    else if (liveHasCurrent) original = live.slice();
+    else if (currentlyPlaying && !currentlyPlaying.isSmartShuffle) original = [currentlyPlaying, ...live];
+    else original = saved.length > 0 ? saved.slice() : live.slice();
+
+    if (currentlyPlaying && !currentlyPlaying.isSmartShuffle && currentId && !original.some((item) => item.id === currentId)) {
+      original.unshift(currentlyPlaying);
+    }
+    if (original.length === 0) return;
+    originalQueueRef.current = original.slice();
+
+    let shuffled: Track[];
+    if (currentlyPlaying && !currentlyPlaying.isSmartShuffle && currentId) {
+      const currentTrack = original.find((item) => item.id === currentId) ?? currentlyPlaying;
+      const rest = original.filter((item) => item.id !== currentId);
+      shuffled = [currentTrack, ...fisherYates(rest)];
+    } else {
+      shuffled = fisherYates(original);
     }
     setQueue(shuffled);
     setIndex(0); // current track already first; no reload / no interruption
@@ -870,7 +908,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   // «Умное перемешивание»: a NEW Fisher–Yates order on every activation,
   // re-press and playlist start. Current + remaining tracks are shuffled; already
   // played prefix stays in place. 3 random playlist tracks -> 1 random smart pick.
-  const enableSmartShuffle = useCallback(() => {
+  const enableSmartShuffle = useCallback((_opts?: { fromHeader?: boolean }) => {
     const live = queueRef.current.slice();
     const currentlyPlaying = trackRef.current;
     const currentId = currentlyPlaying?.id ?? null;
@@ -939,19 +977,19 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     setQueue(instant);
     setIndex(outputCur >= 0 ? outputCur : 0);
 
-    // Background: randomly chosen 6–8 artists, freshly fetched 2–3 tracks per
-    // artist, Fisher–Yates rec pool, strictly inserted 3 playlist -> 1 smart.
+    // Background: five random playlist tracks, Related / Radio picks,
+    // Fisher–Yates rec pool, strictly inserted 3 playlist -> 1 smart.
     void (async () => {
       const taste = await loadSmartTaste();
       if (generation !== smartGenRef.current || shuffleModeRef.current !== "smart") return;
-      const seeds = pickSmartSeeds(source, taste, SMART_SEED_MAX);
+      const seeds = pickSmartSeedTracks(source, taste, SMART_SEED_MAX);
       const excluded = new Set<string>([
         ...source.map(smartTrackKey),
         ...queueRef.current.map(smartTrackKey),
       ]);
       const recs = await fetchSmartRecommendations({ playlist: source, seeds, taste, extraExcludedKeys: excluded });
       if (generation !== smartGenRef.current || shuffleModeRef.current !== "smart") return;
-      const batch = recs.slice(0, Math.max(1, Math.floor(SMART_WINDOW / 4)));
+      const batch = recs.slice(0, Math.max(1, Math.ceil(orderedSource.length / 3)));
 
       if (currentPlaylist) {
         // Rebuild the currently playing + remaining source in-place; preserve
@@ -995,7 +1033,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     try {
       const taste = await loadSmartTaste();
       if (generation !== smartGenRef.current || shuffleModeRef.current !== "smart") return;
-      const seeds = pickSmartSeeds(upcomingSource, taste, SMART_SEED_MAX);
+      const seeds = pickSmartSeedTracks(upcomingSource, taste, SMART_SEED_MAX);
       const excluded = new Set<string>(queueRef.current.map(smartTrackKey));
       const recs = await fetchSmartRecommendations({ playlist: upcomingSource, seeds, taste, extraExcludedKeys: excluded });
       if (generation !== smartGenRef.current || shuffleModeRef.current !== "smart") return;
@@ -1006,7 +1044,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       const head = nowQueue.slice(0, pinned);
       const source = nowQueue.slice(pinned).filter((t) => !t.isSmartShuffle);
       if (source.length === 0) return;
-      const batch = recs.slice(0, Math.max(1, Math.floor(SMART_WINDOW / 4)));
+      const batch = recs.slice(0, Math.max(1, Math.ceil(source.length / 3)));
       // Count the playlist run at `pinned`, then rebuild ONLY the far tail in
       // strictly alternating 3 random playlist -> 1 random smart order.
       let playlistSinceLastSmart = 0;
@@ -1044,10 +1082,13 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       const cleaned = queueRef.current.filter((t) => !t.isSmartShuffle);
       if (cleaned.length !== queueRef.current.length) setQueue(cleaned);
     }
-    if(mode==="off") disableShuffle(); else if(mode==="normal") enableShuffle(); else void enableSmartShuffle();
+    if(mode==="off") disableShuffle(); else if(mode==="shuffle") enableShuffle(); else void enableSmartShuffle();
   }, [disableShuffle,enableShuffle,enableSmartShuffle,setQueue]);
 
-  const toggleShuffle = useCallback(() => { setShuffleMode(shuffleModeRef.current==="off" ? "normal" : "off"); }, [setShuffleMode]);
+  const toggleShuffle = useCallback(() => {
+    const current = shuffleModeRef.current;
+    setShuffleMode(current === "off" ? "shuffle" : current === "shuffle" ? "smart" : "off");
+  }, [setShuffleMode]);
 
   const cycleRepeat = useCallback(() => {
     setRepeatState((current) => {
@@ -1110,7 +1151,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
               known.add(k);
               return true;
             })
-            .map((t) => ({ ...t, isSmartShuffle: true }));
+            .map((t): Track => ({ ...t, isSmartShuffle: true, source: "smart_shuffle" }));
           if (fresh.length > 0) setQueue([...queueRef.current, ...fresh]);
           nextRef.current();
         })
@@ -1150,6 +1191,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       // used to fire an instant fade and cascade 5–7 skips.
       const started = Number.isFinite(active.duration) && active.duration > 10 && active.currentTime > 1.5 && !active.paused;
       const dur = active.duration || durationRef.current || 0; const remaining = dur > 0 ? dur - cur : Infinity;
+      if (waveModeRef.current && started && remaining > 0.05 && remaining <= 15) onTrackEndCheckRef.current?.();
       if (started && crossfadeEnabledRef.current && !isCrossfadingRef.current && dur > crossfadeDurationRef.current * 2 && remaining > 0.05 && remaining <= crossfadeDurationRef.current && hasNextTrack()) {
         isCrossfadingRef.current = true; nextRef.current(crossfadeDurationRef.current); // `next` uses crossfade + matching fade
       }
@@ -1396,6 +1438,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
 
   const setWaveMode = useCallback((on: boolean) => { waveModeRef.current = on; if (on) skippedTrackIds.current.clear(); }, []);
   const setWaveMore = useCallback((handler: (() => void) | null) => { waveMoreRef.current = handler; }, []);
+  const setOnTrackEndCheck = useCallback((handler: (() => void) | null) => { onTrackEndCheckRef.current = handler; }, []);
 
   const addNext = useCallback((track: Track) => {
     upNextRef.current = [...upNextRef.current, track]; setUpNextQueueState(upNextRef.current);
@@ -1443,6 +1486,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       setMuted,
       palette,
       isQueueOpen,
+      currentPlaylistId,
       playFrom,
       playTrack,
       toggle,
@@ -1466,6 +1510,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       addNextTracks,
       setWaveMode,
       setWaveMore,
+      setOnTrackEndCheck,
     }),
     [
       track,
@@ -1488,6 +1533,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       setMuted,
       palette,
       isQueueOpen,
+      currentPlaylistId,
       playFrom,
       playTrack,
       toggle,
@@ -1507,6 +1553,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       addNextTracks,
       setWaveMode,
       setWaveMore,
+      setOnTrackEndCheck,
     ],
   );
 

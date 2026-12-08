@@ -57,9 +57,9 @@ export function Spotlight({ onClose }: { onClose: () => void }) {
 
   const commands = useMemo<Item[]>(() => {
     const q=query.trim().toLowerCase(); const list: Item[] = [
-      { key:"cmd-wave", kind:"command", title:"Включить Мою волну", subtitle:"бесконечный поток", run:()=>{ void wave.startWave(); navigate({type:"wave"}); } },
+      { key:"cmd-wave", kind:"command", title:"Включить Мою волну", subtitle:"бесконечный поток", run:()=>{ void wave.startWave(null).catch(() => undefined); navigate({type:"wave"}); } },
       { key:"cmd-eq", kind:"command", title:"Открыть эквалайзер", subtitle:"10 полос + пресеты", run:()=>{ window.dispatchEvent(new Event("aurora:open-equalizer")); } },
-      { key:"cmd-jam", kind:"command", title:"Создать комнату Aurora Jam", subtitle:"совместное прослушивание", run:()=>{ jam.createRoom(); } },
+      { key:"cmd-jam", kind:"command", title:"Создать комнату Aurora Jam", subtitle:"совместное прослушивание", run:()=>{ if (jam.ready) { try { jam.createRoom(); } catch { /* keep Spotlight safe */ } } } },
       { key:"cmd-stats", kind:"command", title:"Итоги месяца", subtitle:"личная статистика", view:{ type:"stats" } },
     ]; return q ? list.filter((c)=>`${c.title} ${c.subtitle}`.toLowerCase().includes(q)) : list;
   }, [query, wave, jam]);
@@ -68,7 +68,15 @@ export function Spotlight({ onClose }: { onClose: () => void }) {
   const flat = useMemo(()=>groups.flatMap(g=>g.items),[groups]);
   useEffect(()=>{ setActive(0); },[query,remoteTracks.length,remoteArtists.length]); useEffect(()=>{ const el=listRef.current?.querySelector(`[data-i="${active}"]`); el?.scrollIntoView({block:"nearest"}); },[active]);
 
-  const run = (item: Item | undefined) => { if(!item) return; onClose(); if(item.run) { item.run(); return; } if(item.track) { player.playTrack(item.track); return; } if(item.view) navigate(item.view); };
+  const run = (item: Item | undefined) => {
+    if(!item) return;
+    onClose();
+    try {
+      if(item.run) { item.run(); return; }
+      if(item.track) { player.playTrack(item.track); return; }
+      if(item.view) navigate(item.view);
+    } catch { /* a single bad result must never break Spotlight */ }
+  };
 
   const panel = (
     <motion.div key="spotlight" initial={{opacity:0}} animate={{opacity:1}} className="fixed inset-0 z-[300] flex items-start justify-center bg-black/55 px-4 pt-[11vh]" onMouseDown={(e)=>{ if(e.target===e.currentTarget) onClose(); }}>

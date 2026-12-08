@@ -4,6 +4,7 @@ mod commands;
 mod demo;
 mod media;
 mod models;
+mod new_releases;
 mod smart_playlists;
 mod spotify;
 mod state;
@@ -12,6 +13,7 @@ mod tray;
 mod updater;
 mod wave_engine;
 mod youtube;
+mod youtube_quota;
 mod ytdlp;
 
 use std::{ffi::c_void, fs};
@@ -181,6 +183,8 @@ pub fn run() {
             commands::append_crash_log,
             commands::get_status,
             commands::save_credentials,
+            commands::set_youtube_data_api_key,
+            commands::get_youtube_quota,
             commands::oauth_login,
             commands::logout,
             commands::set_cookies_path,

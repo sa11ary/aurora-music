@@ -2,28 +2,25 @@
  * «Умное перемешивание» (Smart Shuffle) — рекомендации вплетаются в очередь
  * ровно по схеме Spotify: 3 трека плейлиста → 1 рекомендация → 3 → 1 …
  *
- * Модуль намеренно не зависит от React: он собирает вкусовой профиль из
- * истории прослушиваний / лайков / дизлайков, выбирает 6–8 артистов текущего
- * плейлиста, запрашивает по 2–3 трека их «похожих» исполнителей во «Моей
- * волне» (Deezer related + Apple iTunes) и перемешивает кандидатов так, чтобы
- * два одинаковых исполнителя никогда не шли подряд.
+ * Модуль намеренно не зависит от React: пять случайных треков плейлиста
+ * (Fisher–Yates) задают Related / Radio seeds; рекомендации фильтруются
+ * (official audio only) и вплетаются строго по шаблону 3 к 1.
  */
 
 import { api } from "./api";
 import { parseTrackArtists } from "./artists";
-import type { Track } from "../types";
+import { isAllowedAudioTrack, isBlockedAudioTitle } from "./musicFilters";
+import type { ShuffleMode, Track } from "../types";
+
+export type { ShuffleMode };
 
 /** Рекомендации внедряются блоками: первые ~35 треков очереди. */
 export const SMART_WINDOW = 35;
-/** Сколько артистов плейлиста анализируем (6–8 разных авторов). */
-export const SMART_SEED_MIN = 6;
-export const SMART_SEED_MAX = 8;
-/** Таймаут одного запроса рекомендаций (Deezer / iTunes). */
-const REC_TIMEOUT_MS = 3000;
-
-/** Мусор, который умное перемешивание не должно подмешивать. */
-const SMART_JUNK_RE =
-  /karaoke|караоке|cover|кавер|slowed|reverb|nightcore|vlog|влог|stream|стрим|\blive\b|live at|8d audio|asmr|урок|lesson|марафон|прохождение|гайд|tutorial|обзор|reaction|реакция|выпуск|серия|шоу|show|podcast|подкаст|интервью|interview|trailer|трейлер|shorts/i;
+/** Smart Shuffle uses exactly five random playlist tracks as Related/Radio seeds. */
+export const SMART_SEED_MIN = 5;
+export const SMART_SEED_MAX = 5;
+/** Таймаут одного запроса рекомендаций. */
+const REC_TIMEOUT_MS = 12000;
 
 export function smartArtistKey(artist: string): string {
   return artist
@@ -45,7 +42,7 @@ export function smartArtistKeys(track: { artist: string; title?: string }): stri
 }
 
 export function isSmartJunk(track: { artist: string; title: string }): boolean {
-  return SMART_JUNK_RE.test(`${track.title} ${track.artist}`);
+  return isBlockedAudioTitle(track.artist, track.title);
 }
 
 function sharesArtist(a: { artist: string; title?: string }, keys: string[]): boolean {
@@ -146,23 +143,11 @@ export function weightedShuffle(source: Track[], _score: Map<string, number>): T
   return fisherYatesShuffle(source);
 }
 
-/** 6–8 randomly sampled distinct playlist artists; neither liked nor frequent artists are pre-ranked. */
-export function pickSmartSeeds(playlist: Track[], _taste: SmartTaste, limit = SMART_SEED_MAX): string[] {
-  const byArtist = new Map<string, string>();
-  for (const track of playlist) {
-    if (!track?.artist) continue;
-    const names = parseTrackArtists(track.artist, track.title);
-    for (const name of names.length > 0 ? names : [track.artist]) {
-      const key = smartArtistKey(name);
-      if (!key || byArtist.has(key)) continue;
-      byArtist.set(key, name.trim());
-    }
-  }
-  const shuffled = fisherYatesShuffle([...byArtist.values()]);
-  const max = Math.max(0, Math.min(limit, shuffled.length));
-  const min = Math.min(max, SMART_SEED_MIN);
-  const count = min === max ? max : min + Math.floor(Math.random() * (max - min + 1));
-  return shuffled.slice(0, count);
+/** Five randomly sampled playlist tracks (Fisher–Yates); never the first N. */
+export function pickSmartSeedTracks(playlist: Track[], _taste?: SmartTaste, limit = SMART_SEED_MAX): Track[] {
+  const usable = playlist.filter((track) => track?.id && track.artist?.trim() && track.title?.trim());
+  const shuffled = fisherYatesShuffle(usable);
+  return shuffled.slice(0, Math.max(0, Math.min(limit, shuffled.length)));
 }
 
 /** Перемешивает кандидатов так, чтобы подряд не шли два одинаковых автора. */
@@ -191,14 +176,13 @@ function withDeadline<T>(promise: Promise<T>, ms: number): Promise<T> {
 }
 
 /**
- * Запрашивает по 2–3 трека «похожих» исполнителей для каждого seed-артиста
- * через «Мою волну» (Deezer `/artist/{id}/related` → `/top?limit=5`, Apple
- * iTunes Search API с `country=ru` для русскоязычных). Один медленный апстрим
- * обрывается на 3 секундах и не блокирует остальные.
+ * Запрашивает похожие аудио-треки (Related / Radio, в т.ч. YouTube Music)
+ * для пяти случайных seed-треков. Один медленный апстрим не блокирует остальные.
  */
 export async function fetchSmartRecommendations(opts: {
   playlist: Track[];
-  seeds: string[];
+  /** Five random playlist tracks; each one requests Related / Radio. */
+  seeds: Track[];
   taste: SmartTaste;
   extraExcludedKeys?: Iterable<string>;
   perSeed?: number;
@@ -211,11 +195,16 @@ export async function fetchSmartRecommendations(opts: {
   for (const key of opts.extraExcludedKeys ?? []) excludedKeys.add(key);
 
   const results = await Promise.allSettled(
-    seeds.map((artist) =>
+    seeds.map((seed) =>
       withDeadline(
         api.waveGenerate(
           { character: "Всё подряд", mood: "", activity: "", language: "Все" },
-          { kind: "artist", artist, title: "", trackId: "" },
+          {
+            kind: "track",
+            artist: seed.artist,
+            title: seed.title,
+            trackId: seed.id.startsWith("spotify::") ? "" : seed.id,
+          },
           perSeed,
           [...excludedKeys],
         ),
@@ -231,6 +220,7 @@ export async function fetchSmartRecommendations(opts: {
     for (const track of Array.isArray(result.value) ? result.value : []) {
       if (!track?.id || !track.artist || !track.title) continue;
       if (playlistIds.has(track.id)) continue;
+      if (!isAllowedAudioTrack(track)) continue;
       if (isSmartJunk(track)) continue;
       if (isDisliked(track, taste.dislikedTracks, taste.dislikedArtists)) continue;
       const key = smartTrackKey(track);
@@ -263,44 +253,35 @@ export function scheduleSmartTail(
   orderedSource: Track[],
   recs: Track[],
   playlistSinceLastSmart = 0,
-  before: Track | null = null,
+  _before: Track | null = null,
 ): Track[] {
   const ordered = orderedSource.filter((track) => !track.isSmartShuffle);
   const smart = fisherYatesShuffle(
     recs
-      .filter((track) => track?.id && track.artist && track.title && !isSmartJunk(track))
-      .map((track) => track.isSmartShuffle ? track : { ...track, isSmartShuffle: true }),
+      .filter((track) =>
+        track?.id &&
+        track.artist &&
+        track.title &&
+        isAllowedAudioTrack(track) &&
+        !isSmartJunk(track),
+      )
+      .map((track): Track => ({
+        ...track,
+        isSmartShuffle: true,
+        source: "smart_shuffle",
+      })),
   );
-  // `fetchSmartRecommendations` already shuffles; this keeps every caller random.
   const out: Track[] = [];
-  let prev = before ? smartArtistKeys(before) : [];
   let cursor = 0;
   let playlistCount = Math.max(0, Math.min(3, playlistSinceLastSmart));
 
   while (cursor < ordered.length) {
-    // Reorder only remaining playlist tracks to avoid consecutive artists.
-    if (prev.length > 0) {
-      const alt = ordered.findIndex((track, i) => i >= cursor && !sharesArtist(track, prev));
-      if (alt > cursor) {
-        const [picked] = ordered.splice(alt, 1);
-        ordered.splice(cursor, 0, picked);
-      }
-    }
     out.push(ordered[cursor]);
     cursor += 1;
-    prev = smartArtistKeys(out[out.length - 1]);
     playlistCount += 1;
-
     if (playlistCount >= 3 && smart.length > 0) {
-      const next = cursor < ordered.length ? smartArtistKeys(ordered[cursor]) : [];
-      let pick = smart.findIndex((track) => !sharesArtist(track, prev) && !sharesArtist(track, next));
-      if (pick >= 0) {
-        out.push(smart.splice(pick, 1)[0]);
-        prev = smartArtistKeys(out[out.length - 1]);
-        playlistCount = 0;
-      }
-      // If no safe recommendation exists, try again after another playlist track;
-      // never insert a conflicting artist and never drop a playlist track.
+      out.push(smart.shift()!);
+      playlistCount = 0;
     }
   }
   return out;
@@ -310,10 +291,12 @@ export function buildSmartQueue(
   orderedSource: Track[],
   current: Track | null,
   recs: Track[],
-  before: Track | null = null,
+  _before: Track | null = null,
 ): Track[] {
-  if (orderedSource.length === 0) return [];
-  const ordered = orderedSource.filter((track) => !track.isSmartShuffle);
+  const ordered = orderedSource.filter((track) => track && !track.isSmartShuffle);
+  if (ordered.length === 0) return [];
+
+  // Put `current` first without reordering any other already-Fisher-Yates tracks.
   if (current) {
     const index = ordered.findIndex((track) => track.id === current.id);
     if (index > 0) ordered.unshift(...ordered.splice(index, 1));
@@ -321,43 +304,38 @@ export function buildSmartQueue(
   }
 
   const playlistKeys = new Set(orderedSource.map(smartTrackKey));
+  if (current) playlistKeys.add(smartTrackKey(current));
   const seen = new Set<string>();
   const smart: Track[] = [];
   for (const track of recs) {
     if (!track?.id || !track.artist || !track.title) continue;
+    if (!isAllowedAudioTrack(track)) continue;
     if (isSmartJunk(track)) continue;
     const key = smartTrackKey(track);
     if (playlistKeys.has(key) || seen.has(key)) continue;
     seen.add(key);
-    smart.push(track.isSmartShuffle ? track : { ...track, isSmartShuffle: true });
+    smart.push({
+      ...track,
+      isSmartShuffle: true,
+      source: "smart_shuffle",
+    });
   }
 
   const out: Track[] = [];
-  const initialPrevKeys = before ? smartArtistKeys(before) : [];
+  let playlistSinceRec = 0;
   let cursor = 0;
   while (cursor < ordered.length) {
-    let added = 0;
-    while (added < 3 && cursor < ordered.length) {
-      // По возможности не ставим рядом двух исполнителей одного трека.
-      const prev = out.length > 0 ? smartArtistKeys(out[out.length - 1]) : initialPrevKeys;
-      if (prev.length > 0) {
-        const alt = ordered.findIndex((track, i) => i >= cursor && !sharesArtist(track, prev));
-        if (alt > cursor) {
-          const [picked] = ordered.splice(alt, 1);
-          ordered.splice(cursor, 0, picked);
-        }
-      }
-      out.push(ordered[cursor]);
-      cursor += 1;
-      added += 1;
+    out.push(ordered[cursor]);
+    cursor += 1;
+    playlistSinceRec += 1;
+
+    // Strict Spotify template: 3 playlist tracks -> 1 recommendation -> 3 -> 1.
+    // Never insert two smart picks together, never drop/reorder playlist tracks,
+    // and stop inserting recommendations when the rec pool is exhausted.
+    if (playlistSinceRec >= 3 && smart.length > 0) {
+      out.push(smart.shift()!);
+      playlistSinceRec = 0;
     }
-    if (cursor >= ordered.length || smart.length === 0) continue;
-    // 1 умный трек после каждых 3 треков плейлиста.
-    const prev = out.length > 0 ? smartArtistKeys(out[out.length - 1]) : initialPrevKeys;
-    const next = smartArtistKeys(ordered[cursor]);
-    let pick = smart.findIndex((track) => !sharesArtist(track, prev) && !sharesArtist(track, next));
-    if (pick < 0) continue; // skip a conflicting recommendation, NEVER drop playlist tracks or make a gap
-    out.push(smart.splice(pick, 1)[0]);
   }
 
   return out;

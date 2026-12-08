@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api } from "../lib/api";
+import { api, errorMessage, humanizeError } from "../lib/api";
 import { useToast } from "../state/ToastContext";
 import type { Playlist, SyncLink } from "../types";
 
@@ -20,6 +20,7 @@ export function SyncSettings() {
 
   const spotifyName = spotifyPlaylists.find((p) => p.id === spotifyId)?.title ?? "";
   const youtubeName = youtubePlaylists.find((p) => p.id === youtubeId)?.title ?? "";
+  const showError = (error: unknown) => toast.push(humanizeError(errorMessage(error)), "error");
 
   return (
     <section className="liquid-glass-inner rounded-2xl border border-white/[0.1] p-4">
@@ -93,7 +94,7 @@ export function SyncSettings() {
                     const added = await api.syncNow(link.id);
                     toast.push(added > 0 ? `Добавлено ${added} новых треков из Spotify в YouTube` : "Новых треков нет", added > 0 ? "success" : "info");
                     setLinks(await api.syncList());
-                  } catch (e) { toast.push(typeof e === "string" ? e : "Ошибка синхронизации", "error"); }
+                  } catch (e) { showError(e); }
                   finally { setBusy(false); }
                 }}
                 className="rounded-md border border-white/15 bg-white/[0.05] px-2 py-1 font-semibold text-white/80 disabled:opacity-50"

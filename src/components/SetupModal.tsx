@@ -20,7 +20,7 @@ import {
   X,
 } from "lucide-react";
 import clsx from "clsx";
-import { api, errorMessage, humanizeError } from "../lib/api";
+import { api, errorMessage, humanizeError, type YouTubeQuotaStatus } from "../lib/api";
 import { useLibrary } from "../state/LibraryContext";
 import { useToast } from "../state/ToastContext";
 
@@ -35,7 +35,12 @@ export function SetupModal() {
 
   const [clientId, setClientId] = useState(status?.clientId ?? "");
   const [clientSecret, setClientSecret] = useState("");
+  const [youtubeDataApiKey, setYoutubeDataApiKey] = useState("");
   const [showSecret, setShowSecret] = useState(false);
+  const [showYoutubeDataApiKey, setShowYoutubeDataApiKey] = useState(false);
+  const [youtubeQuota, setYoutubeQuota] = useState<YouTubeQuotaStatus | null>(null);
+
+  useEffect(() => { setClientId(status?.clientId ?? ""); }, [status?.clientId]);
   const [crossfade, setCrossfadeState] = useState(false);
   const [crossfadeDuration, setCrossfadeDurationState] = useState(4);
   const [saving, setSaving] = useState(false);
@@ -58,9 +63,27 @@ export function SetupModal() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [settingsOpen, loggingIn, setSettingsOpen]);
 
+  const refreshYoutubeQuota = async () => {
+    try { setYoutubeQuota(await api.getYoutubeQuota()); } catch { /* keyless fallback */ }
+  };
+
+  useEffect(() => { if (settingsOpen) void refreshYoutubeQuota(); }, [settingsOpen]);
+
   const close = () => {
     if (loggingIn) return;
     setSettingsOpen(false);
+  };
+
+  const saveYoutubeDataApiKey = async () => {
+    try {
+      const next = await api.setYoutubeDataApiKey(youtubeDataApiKey.trim());
+      setStatus(next);
+      setYoutubeDataApiKey("");
+      await refreshYoutubeQuota();
+      toast.push("YouTube Data API v3 key сохранён.", "success");
+    } catch (error) {
+      toast.push(humanizeError(errorMessage(error)), "error");
+    }
   };
 
   const saveCredentials = async (): Promise<boolean> => {
@@ -378,6 +401,44 @@ export function SetupModal() {
               )}
 
               <form onSubmit={handleSubmit} className="space-y-3.5">
+                <Field
+                  label="YouTube Data API v3 Key"
+                  hint={status?.youtubeDataApiKeySet ? "ключ уже подключён — введите новый, чтобы заменить" : "опционально; можно подхватить из .env / окружения"}
+                >
+                  <div className="relative">
+                    <input
+                      value={youtubeDataApiKey}
+                      onChange={(event) => setYoutubeDataApiKey(event.target.value)}
+                      type={showYoutubeDataApiKey ? "text" : "password"}
+                      placeholder={status?.youtubeDataApiKeySet ? "••••••••••••••••" : "AIza..."}
+                      spellCheck={false}
+                      autoComplete="off"
+                      className="h-10 w-full rounded-xl border border-white/[0.09] bg-black/25 px-3 pr-10 text-[12.5px] text-white/88 placeholder:text-white/22 outline-none transition-colors focus:border-white/20"
+                    />
+                    <button
+                      type="button"
+                      aria-label={showYoutubeDataApiKey ? "Скрыть" : "Показать"}
+                      onClick={() => setShowYoutubeDataApiKey((current) => !current)}
+                      className="absolute right-2 top-1/2 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-lg text-white/35 transition-colors hover:bg-white/5 hover:text-white/70"
+                    >
+                      {showYoutubeDataApiKey ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                    </button>
+                  </div>
+                  <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void saveYoutubeDataApiKey()}
+                      className="rounded-full border border-white/15 bg-white/[0.05] px-3 py-1.5 text-[11px] font-medium text-white/75 hover:bg-white/[0.1]"
+                    >
+                      Сохранить API key
+                    </button>
+                    <span className="text-[10.5px] tabular-nums text-white/45">
+                      Использовано сегодня: {youtubeQuota?.usedToday ?? 0} / {youtubeQuota?.softDailyLimit ?? 2500} units
+                      <span className="ml-1 text-white/30">(бесплатно {youtubeQuota?.freeDailyLimit ?? 10000}; reset {youtubeQuota?.reset ?? "00:00 PST"})</span>
+                    </span>
+                  </div>
+                </Field>
+
                 <Field label="OAuth Client ID">
                   <input
                     value={clientId}

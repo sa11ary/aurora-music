@@ -145,7 +145,7 @@ pub async fn playlist_tracks(state:&AppState,playlist_id:&str,app:Option<&AppHan
     let cache=state.auth_path.with_file_name("playlist_cache").join(format!("spotify_{}.json",safe(&id)));
     let cached:Option<Vec<Track>>=std::fs::read_to_string(&cache).ok().and_then(|r|serde_json::from_str(&r).ok());
     match fetch_tracks(state,&id,app,playlist_id).await {
-        Ok(tracks)=>{ let _=std::fs::create_dir_all(cache.parent().unwrap()); let _=std::fs::write(&cache,serde_json::to_string(&tracks).unwrap_or_default()); Ok(tracks) }
+        Ok(tracks)=>{ if let Some(parent)=cache.parent(){ let _=std::fs::create_dir_all(parent); } let _=std::fs::write(&cache,serde_json::to_string(&tracks).unwrap_or_default()); Ok(tracks) }
         Err(e)=>cached.ok_or(e),
     }
 }

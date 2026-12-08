@@ -81,6 +81,23 @@ pub async fn oauth_login(state: State<'_, AppState>) -> Result<AuthStatus, Strin
 }
 
 #[tauri::command]
+pub fn set_youtube_data_api_key(
+    state: State<'_, AppState>,
+    api_key: String,
+) -> Result<AuthStatus, String> {
+    let mut cfg = state.snapshot_config();
+    let trimmed = api_key.trim();
+    cfg.youtube_data_api_key = if trimmed.is_empty() { None } else { Some(trimmed.to_string()) };
+    state.save_config(&cfg)?;
+    Ok(state.status())
+}
+
+#[tauri::command]
+pub fn get_youtube_quota(state: State<'_, AppState>) -> crate::youtube_quota::QuotaStatus {
+    crate::youtube_quota::status(&state)
+}
+
+#[tauri::command]
 pub fn logout(state: State<'_, AppState>) -> Result<AuthStatus, String> {
     let mut cfg = state.snapshot_config();
     cfg.tokens = None;
@@ -346,7 +363,7 @@ async fn resolve_spotify(
     generation: Option<u64>,
 ) -> Result<String, String> {
     let query = format!("{artist} - {title}");
-    let cache_key = format!("{artist}::{title}");
+    let cache_key = format!("spotify::{artist}::{title}");
     // Fast `ytsearch1` first (no `--print-json` rescoring); fall back to the
     // robust `ytsearch5` picker. Source-verified music only. No re-prints.
     match ytdlp::resolve_fast_query(state, &cache_key, &query, expected_duration_sec, generation).await {
@@ -1588,89 +1605,7 @@ fn urlencoding(s: &str) -> String {
 pub async fn new_releases(
     state: tauri::State<'_, AppState>,
     kind: String,
-) -> Result<Vec<serde_json::Value>, String> {
-    let client = reqwest::Client::builder()
-        .user_agent("AuroraMusic/0.1")
-        .build()
-        .map_err(|e| e.to_string())?;
-    let mut out: Vec<serde_json::Value> = Vec::new();
-
-    // Spotify new-releases when OAuth connected
-    if crate::spotify::is_authenticated(&state) {
-        if let Ok(json) = crate::spotify::spotify_browse_new_releases(&state).await {
-            if let Some(items) = json.pointer("/albums/items").and_then(|a| a.as_array()) {
-                for a in items {
-                    let cover = a["images"]
-                        .as_array()
-                        .and_then(|i| i.first())
-                        .and_then(|i| i["url"].as_str())
-                        .unwrap_or_default()
-                        .to_string();
-                    let artist = a["artists"]
-                        .as_array()
-                        .map(|x| {
-                            x.iter()
-                                .filter_map(|y| y["name"].as_str())
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        })
-                        .unwrap_or_default();
-                    out.push(serde_json::json!({ "kind":"album","source":"spotify","id":a["id"].as_str().unwrap_or_default(),"title":a["name"].as_str().unwrap_or_default(),"artist":artist,"cover":cover,"albumType":a["album_type"].as_str().unwrap_or("album") }));
-                }
-            }
-        }
-    }
-
-    // Deezer always (no keys)
-    if let Ok(res) = client
-        .get("https://api.deezer.com/editorial/0/releases")
-        .send()
-        .await
-    {
-        if let Ok(j) = res.json::<serde_json::Value>().await {
-            if let Some(items) = j["data"].as_array() {
-                for a in items {
-                    let cover = a["cover_medium"]
-                        .as_str()
-                        .or_else(|| a["cover"].as_str())
-                        .unwrap_or_default()
-                        .to_string();
-                    let id = a["id"].to_string();
-                    out.push(serde_json::json!({ "kind":"album","source":"deezer","id":id,"title":a["title"].as_str().unwrap_or_default(),"artist":a["artist"]["name"].as_str().unwrap_or_default(),"cover":cover,"albumType":a["record_type"].as_str().unwrap_or("album") }));
-                }
-            }
-        }
-    }
-    if let Ok(res) = client
-        .get("https://api.deezer.com/chart/0/tracks")
-        .send()
-        .await
-    {
-        if let Ok(j) = res.json::<serde_json::Value>().await {
-            if let Some(items) = j["data"].as_array() {
-                for t in items {
-                    let cover = t["album"]["cover_medium"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_string();
-                    let id = t["id"].to_string();
-                    out.push(serde_json::json!({ "kind":"track","source":"deezer","id":id,"title":t["title"].as_str().unwrap_or_default(),"artist":t["artist"]["name"].as_str().unwrap_or_default(),"cover":cover,"albumType":"single" }));
-                }
-            }
-        }
-    }
-
-    let k = kind.to_lowercase();
-    if k.contains("single") {
-        out.retain(|x| {
-            x["kind"].as_str() == Some("track")
-                || x["albumType"]
-                    .as_str()
-                    .map(|s| s == "single")
-                    .unwrap_or(false)
-        });
-    } else if k.contains("album") {
-        out.retain(|x| x["kind"].as_str() == Some("album"));
-    }
-    Ok(out)
+    force: Option<bool>,
+) -> Result<Vec<crate::new_releases::ReleaseItem>, String> {
+    crate::new_releases::new_releases(&state, &kind, force.unwrap_or(false)).await
 }

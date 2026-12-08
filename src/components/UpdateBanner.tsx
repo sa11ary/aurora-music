@@ -34,7 +34,11 @@ export function UpdateBanner() {
   }, []);
 
   const install = async () => {
-    if (!info?.downloadUrl) { window.open(info?.releaseUrl ?? "https://github.com", "_blank"); return; }
+    if (!info?.downloadUrl) {
+      const releaseUrl = info?.releaseUrl ?? "https://github.com";
+      try { await api.openUrl(releaseUrl); } catch (e) { toast.push(typeof e === "string" ? e : "Не удалось открыть страницу релиза", "error"); }
+      return;
+    }
     setInstalling(true); setProgress(0);
     try { await api.installUpdate(info.downloadUrl); }
     catch (e) {
@@ -61,7 +65,7 @@ export function UpdateBanner() {
               ) : (
                 <div className="mt-3 flex items-center gap-2">
                   <motion.button type="button" whileHover={{ scale: 1.04 }} whileTap={{ scale: 0.96 }} onClick={() => void install()} className="flex items-center gap-1.5 rounded-full bg-white px-4 py-1.5 text-[12px] font-semibold text-black"><Download className="h-3.5 w-3.5" />Обновить</motion.button>
-                  {info.releaseUrl && <a href={info.releaseUrl} target="_blank" rel="noreferrer" className="text-[11px] text-white/45 hover:text-white/80">страница релиза</a>}
+                  {info.releaseUrl && <button type="button" onClick={() => { void api.openUrl(info.releaseUrl!).catch(() => undefined); }} className="text-[11px] text-white/45 hover:text-white/80">страница релиза</button>}
                 </div>
               )}
             </div>

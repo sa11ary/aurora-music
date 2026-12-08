@@ -26,6 +26,7 @@ export function SearchView({ initialQuery = "" }: { initialQuery?: string }) {
   useEffect(() => {
     const trimmed = query.trim();
     if (!trimmed) {
+      tokenRef.current += 1; // invalidate any in-flight result from an older query
       setResults([]);
       setSearched(false);
       setSearching(false);

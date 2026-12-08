@@ -3,11 +3,13 @@ import clsx from "clsx";
 import { usePlayer } from "../state/PlayerContext";
 import { useEffect, useRef, useState } from "react";
 import { formatTime } from "../lib/format";
+import { api } from "../lib/api";
 import { AddToPlaylist } from "./AddToPlaylist";
 import { ArtistLinks } from "./ArtistLinks";
 import { Cover } from "./Cover";
 import { Equalizer } from "./Equalizer";
 import { useTrackMeta } from "../lib/trackMeta";
+import { useToast } from "../state/ToastContext";
 import type { Track } from "../types";
 
 /** Renders «Умное перемешивание» for a queue row; only the first visible rows
@@ -21,6 +23,58 @@ const PAST_VISIBLE = 5;
 const UPCOMING_VISIBLE = 50;
 const META_ROWS = 15;
 
+/** Smart rec: one click saves into the currently playing playlist; + -> ✓. */
+function SmartAddButton({ track }: { track: Track }) {
+  const player = usePlayer();
+  const toast = useToast();
+  const [added, setAdded] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const currentPlaylistId = player.currentPlaylistId;
+  const canQuickAdd = Boolean(
+    currentPlaylistId &&
+      currentPlaylistId !== "LL" &&
+      !currentPlaylistId.startsWith("spotify"),
+  );
+
+  if (!canQuickAdd || !currentPlaylistId) return <AddToPlaylist track={track} />;
+  const playlistId = currentPlaylistId;
+
+  const onClick = async (event: React.MouseEvent) => {
+    event.stopPropagation();
+    event.preventDefault();
+    if (added || busy) return;
+    setBusy(true);
+    try {
+      const savedTrack: Track = { ...track, isSmartShuffle: false, source: undefined };
+      if (playlistId.startsWith("local-")) {
+        await api.localAddToPlaylist(playlistId, savedTrack);
+      } else {
+        await api.addToPlaylist(playlistId, track.id);
+      }
+      setAdded(true);
+      toast.push("Рекомендация добавлена в текущий плейлист", "success");
+    } catch (error) {
+      toast.push(typeof error === "string" ? error : "Не удалось добавить", "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <button
+      type="button"
+      aria-label={added ? "Добавлено в плейлист" : "Добавить в плейлист"}
+      title={added ? "Добавлено" : "Добавить в плейлист"}
+      disabled={busy || added}
+      onMouseDown={(event) => event.stopPropagation()}
+      onClick={(event) => void onClick(event)}
+      className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.06] text-white/70 transition hover:bg-white/[0.12] hover:text-white disabled:cursor-default disabled:opacity-90"
+    >
+      <span aria-hidden="true" className="text-[13px] leading-none">{added ? "✓" : "+"}</span>
+    </button>
+  );
+}
+
 export function QueuePanel() {
   const player = usePlayer();
   const activeRef = useRef<HTMLDivElement | null>(null);
@@ -31,6 +85,7 @@ export function QueuePanel() {
 
   // Sliding window: at most 5 played + N upcoming tracks are ever in the DOM.
   const current = player.index;
+  const activeTrack = current >= 0 && current < queue.length ? queue[current] : null;
   const start = current >= 0 ? Math.max(0, current - PAST_VISIBLE) : 0;
   const anchor = current >= 0 ? current : 0;
   const end = Math.min(queue.length, anchor + extraUpcoming);
@@ -89,6 +144,9 @@ export function QueuePanel() {
           transition: "transform 220ms cubic-bezier(0.22, 1, 0.36, 1), visibility 220ms",
           willChange: "transform",
           contain: "layout paint style",
+          background: "rgba(16, 16, 20, 0.94)",
+          backdropFilter: "blur(32px)",
+          WebkitBackdropFilter: "blur(32px)",
         }}
       >
         <div className="flex items-center justify-between border-b border-white/[0.06] px-5 py-4">
@@ -96,6 +154,7 @@ export function QueuePanel() {
                 <ListMusic className="h-4 w-4 shrink-0 text-white/45" />
                 <span className="shrink-0 text-[13px] font-semibold text-white/85">Очередь</span>
                 <span className="shrink-0 text-[11px] text-white/30">{queue.length}</span>
+                <span className="shrink-0 rounded-full border border-white/10 bg-white/[0.04] px-2 py-0.5 text-[10px] font-semibold text-white/55">{player.shuffleMode}</span>
                 {smart && (
                   <span className="flex min-w-0 items-center gap-1 truncate rounded-full border border-[#ff8fa6]/30 bg-[#ff8fa6]/10 px-2 py-0.5 text-[10px] font-semibold text-[#ffb3c6]">
                     <Sparkles className="h-3 w-3 shrink-0" />
@@ -170,6 +229,8 @@ export function QueuePanel() {
                         src={track.cover}
                         trackId={track.id}
                         alt={track.title}
+                        artist={track.artist}
+                        title={track.title}
                         className="h-9 w-9"
                         rounded="rounded-[6px]"
                         iconClassName="h-4 w-4"
@@ -202,12 +263,12 @@ export function QueuePanel() {
                       </div>
                       {isSmart && (
                         <span className="mt-1 inline-flex items-center gap-1 rounded-full border border-[#ff8fa6]/25 bg-[#ff8fa6]/10 px-1.5 py-[1px] text-[9px] font-semibold leading-tight text-[#ffb3c6]">
-                          <Sparkles className="h-2.5 w-2.5 shrink-0" />
-                          Умное перемешивание
+                          <span aria-hidden="true">✦</span>
+                          Рекомендация
                         </span>
                       )}
                     </div>
-                    <AddToPlaylist track={track} />
+                    {isSmart ? <SmartAddButton track={track} /> : <AddToPlaylist track={track} />}
                     <span className="text-[10px] tabular-nums text-white/28">
                       {formatTime(track.duration)}
                     </span>
@@ -232,7 +293,7 @@ export function QueuePanel() {
                   ? "Повтор текущего трека"
                   : smart
                     ? "Умное перемешивание: 3 трека плейлиста → 1 рекомендация ✨"
-                    : player.shuffle
+                    : player.shuffleMode === "shuffle"
                       ? "Перемешивание включено"
                       : player.repeat === "all"
                         ? "Повтор всей очереди"

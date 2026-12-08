@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { motion } from "framer-motion";
-import { ListMusic, Plus } from "lucide-react";
+import { Check, ListMusic, Plus } from "lucide-react";
 import { api } from "../lib/api";
 import { useLibrary } from "../state/LibraryContext";
 import { useToast } from "../state/ToastContext";
@@ -17,6 +17,7 @@ export function AddToPlaylist({ track }: { track: Track }) {
   const [open, setOpen] = useState(false);
   const [creating, setCreating] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [added, setAdded] = useState(false);
   const [localPlaylists, setLocalPlaylists] = useState<Playlist[]>([]);
   const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
@@ -48,7 +49,7 @@ export function AddToPlaylist({ track }: { track: Track }) {
 
   // context-menu `+` / «Добавить в плейлист» triggers this instance for matching track
   useEffect(() => {
-    const onOpen = (e: Event) => { const id=(e as CustomEvent<{trackId?:string}>).detail?.trackId; if(id && id!==track.id) return; setOpen(true); requestAnimationFrame(place); };
+    const onOpen = (e: Event) => { const id=(e as CustomEvent<{trackId?:string}>).detail?.trackId; if(id && id!==track.id) return; e.stopPropagation(); setOpen(true); place(); requestAnimationFrame(place); };
     window.addEventListener("aurora:open-add-playlist", onOpen as EventListener); return () => window.removeEventListener("aurora:open-add-playlist", onOpen as EventListener);
   }, [track.id]);
 
@@ -83,6 +84,7 @@ export function AddToPlaylist({ track }: { track: Track }) {
         await api.addToPlaylist(playlist.id, track.id); // `playlistItems.insert`
       }
       toast.push(`Добавлено в «${playlist.title}»`, "success");
+      setAdded(true);
       setOpen(false);
       void refresh(true);
     } catch (e) {
@@ -92,7 +94,7 @@ export function AddToPlaylist({ track }: { track: Track }) {
 
   const addLocal = async () => {
     if (busy) return; setBusy(true);
-    try { const p = await api.localCreatePlaylist("Мой локальный плейлист"); await api.localAddToPlaylist(p.id, track); setLocalPlaylists(await api.localPlaylists()); toast.push(`Добавлено в «${p.title}»`, "success"); setOpen(false); }
+    try { const p = await api.localCreatePlaylist("Мой локальный плейлист"); await api.localAddToPlaylist(p.id, track); setLocalPlaylists(await api.localPlaylists()); toast.push(`Добавлено в «${p.title}»`, "success"); setAdded(true); setOpen(false); }
     catch { toast.push("Не удалось создать локальный плейлист", "error"); } finally { setBusy(false); }
   };
 
@@ -111,7 +113,7 @@ export function AddToPlaylist({ track }: { track: Track }) {
         onKeyDown={(e) => e.stopPropagation()}
         className="flex h-7 w-7 items-center justify-center rounded-full border border-white/10 bg-white/[0.06] text-white/70 opacity-90 transition-opacity hover:bg-white/[0.12] hover:text-white"
       >
-        <Plus className="h-3.5 w-3.5" />
+        {added ? <Check className="h-3.5 w-3.5 text-[#ff8fa6]" /> : <Plus className="h-3.5 w-3.5" />}
       </motion.button>
 
       {open && pos && createPortal(

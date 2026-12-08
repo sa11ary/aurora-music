@@ -96,7 +96,7 @@ async fn handle(client: Client, sock: &mut tokio::net::TcpStream) -> Result<(), 
         }
     }
 
-    if !(target.starts_with("/audio-proxy?") || target.starts_with("/audio-proxy?")) {
+    if !target.starts_with("/audio-proxy?") {
         respond(sock, 404, "text/plain", b"not found", vec![]).await;
         return Ok(());
     }
