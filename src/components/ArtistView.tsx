@@ -30,20 +30,22 @@ interface Card {
 interface TopItem { key: string; title: string; artist: string; album: string; cover: string; duration: number }
 interface AlbumItem { key: string; title: string; cover: string; meta: string }
 
-function trackOf(t: DeezerTrack, artistName: string): Track {
-  const artist = t.artist?.name ?? artistName;
+function trackOf(t: DeezerTrack | null | undefined, artistName: string | null | undefined): Track {
+  const safeT = t ?? ({ title: "", } as DeezerTrack);
+  const artist = safeT.artist?.name ?? artistName ?? "Неизвестный исполнитель";
+  const title = typeof safeT.title === "string" && safeT.title.trim() ? safeT.title : "Без названия";
   return {
-    id: `spotify::${artist}::${t.title}`,
-    title: t.title,
+    id: `spotify::${artist}::${title}`,
+    title,
     artist,
-    album: t.album?.title ?? "",
-    cover: t.album?.cover_medium ?? t.album?.cover_big ?? "",
-    duration: t.duration ?? 0,
+    album: safeT.album?.title ?? "",
+    cover: safeT.album?.cover_medium ?? safeT.album?.cover_big ?? "",
+    duration: typeof safeT.duration === "number" && Number.isFinite(safeT.duration) ? safeT.duration : 0,
   };
 }
 
 function artOf(url?: string): string {
-  if (!url) return "";
+  if (typeof url !== "string" || !url) return "";
   return url.replace(/\/\d+x\d+bb\./, "/600x600bb.").replace("100x100bb", "600x600bb");
 }
 
@@ -59,35 +61,37 @@ async function fetchJson<T>(url: string, signal: AbortSignal): Promise<T | null>
 
 /** Шаг 1+2: точный поиск артиста в Deezer, иначе — по трекам. Возвращает id. */
 async function resolveDeezerArtistId(name: string, signal: AbortSignal): Promise<number | null> {
-  const target = name.trim().toLowerCase();
+  const target = (name ?? "").trim().toLowerCase(); if (!target) return null;
   const search = await fetchJson<{ data?: DeezerArtistFull[] }>(
-    `https://api.deezer.com/search/artist?q=${encodeURIComponent(name)}&limit=5`,
+    `https://api.deezer.com/search/artist?q=${encodeURIComponent(name ?? "")}&limit=5`,
     signal,
   );
-  const exact = search?.data?.find((a) => a.name.trim().toLowerCase() === target);
-  if (exact) return exact.id;
+  const searchData = Array.isArray(search?.data) ? search.data : [];
+  const exact = searchData.find((a) => typeof a?.name === "string" && a.name.trim().toLowerCase() === target);
+  if (exact?.id) return exact.id;
 
   // Шаг 2: артист может не находиться напрямую — вытаскиваем из результатов треков.
   const tracks = await fetchJson<{ data?: DeezerTrack[] }>(
-    `https://api.deezer.com/search?q=${encodeURIComponent(`artist:"${name}"`)}&limit=5`,
+    `https://api.deezer.com/search?q=${encodeURIComponent(`artist:"${name ?? ""}"`)}&limit=5`,
     signal,
   );
-  const fromTrack = tracks?.data?.[0]?.artist as (DeezerArtistFull | undefined);
+  const trackData = Array.isArray(tracks?.data) ? tracks.data : [];
+  const fromTrack = trackData[0]?.artist as (DeezerArtistFull | undefined);
   if (fromTrack && (fromTrack as { id?: number }).id) return (fromTrack as { id: number }).id;
   // Мягкий фолбэк на первое совпадение поиска артиста.
-  return search?.data?.[0]?.id ?? null;
+  return searchData[0]?.id ?? null;
 }
 
 /** Шаг 3: Apple iTunes — карточка всегда собирается, даже без Deezer. */
 async function resolveItunes(name: string, signal: AbortSignal): Promise<{ card: Card; top: TopItem[]; albums: AlbumItem[] } | null> {
-  const target = name.trim().toLowerCase();
+  const target = (name ?? "").trim().toLowerCase();
   let results: ItunesTrack[] = [];
   for (const country of ["ru", "us"]) {
     const json = await fetchJson<{ results?: ItunesTrack[] }>(
       `https://itunes.apple.com/search?term=${encodeURIComponent(name)}&country=${country}&media=music&entity=song&limit=25`,
       signal,
     );
-    const all = (json?.results ?? []).filter((t) => t.trackName && t.artistName);
+    const all = (Array.isArray(json?.results) ? json.results : []).filter((t): t is ItunesTrack => Boolean(t?.trackName && t?.artistName));
     const own = all.filter((t) => {
       const a = (t.artistName ?? "").toLowerCase();
       return a.includes(target) || target.includes(a);
@@ -97,7 +101,8 @@ async function resolveItunes(name: string, signal: AbortSignal): Promise<{ card:
   }
   if (results.length === 0) return null;
 
-  const artistName = results[0].artistName ?? name;
+  const firstResult = Array.isArray(results) && results.length > 0 ? results[0] : null; if (!firstResult) return null;
+  const artistName = firstResult.artistName ?? name ?? "Неизвестный исполнитель";
   const seen = new Set<string>();
   const top: TopItem[] = [];
   for (const t of results) {
@@ -131,7 +136,7 @@ async function resolveItunes(name: string, signal: AbortSignal): Promise<{ card:
   return {
     card: {
       name: artistName,
-      picture: artOf(results[0].artworkUrl100),
+      picture: artOf(firstResult.artworkUrl100),
       albumsCount: albumMap.size,
       source: "itunes",
     },

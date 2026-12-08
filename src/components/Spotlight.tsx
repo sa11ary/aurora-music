@@ -31,7 +31,7 @@ export function Spotlight({ onClose }: { onClose: () => void }) {
   useEffect(() => {
     let cancelled = false; const controller = new AbortController(); const q = query.trim(); if (!q) { setRemoteTracks([]); setRemoteArtists([]); return; }
     const timer = setTimeout(() => { void (async () => {
-      try { const [tr, ar] = await Promise.all([ fetch(`https://api.deezer.com/search?q=${encodeURIComponent(q)}&limit=8`,{signal:controller.signal}).then((r)=>r.json()), fetch(`https://api.deezer.com/search/artist?q=${encodeURIComponent(q)}&limit=8`,{signal:controller.signal}).then((r)=>r.json()) ]); if (cancelled) return; setRemoteTracks(tr?.data ?? []); setRemoteArtists(ar?.data ?? []); } catch { /* silent */ }
+      try { const [tr, ar] = await Promise.all([ fetch(`https://api.deezer.com/search?q=${encodeURIComponent(q)}&limit=8`,{signal:controller.signal}).then((r)=>r.json()), fetch(`https://api.deezer.com/search/artist?q=${encodeURIComponent(q)}&limit=8`,{signal:controller.signal}).then((r)=>r.json()) ]); if (cancelled) return; setRemoteTracks(Array.isArray(tr?.data) ? tr.data : []); setRemoteArtists(Array.isArray(ar?.data) ? ar.data : []); } catch { /* silent */ }
     })(); }, 200);
     return () => { cancelled = true; controller.abort(); clearTimeout(timer); };
   }, [query]);
@@ -44,8 +44,8 @@ export function Spotlight({ onClose }: { onClose: () => void }) {
   }, [query, library.library, library.spotifyLibrary]);
 
   const remoteItems = useMemo<Item[]>(() => {
-    const tracks = remoteTracks.map((t): Item => { const artist=t.artist?.name ?? ""; const title=t.title; return { key:`deezer-track-${t.id}`, kind:"track", title, subtitle:artist, cover:t.album?.cover_medium, track:{ id:`spotify::${artist}::${title}`, title, artist, album:t.album?.title ?? "", cover:t.album?.cover_medium ?? "", duration:t.duration ?? 0 } }; });
-    const artists = remoteArtists.map((a): Item => ({ key:`deezer-artist-${a.id}`, kind:"artist", title:a.name, subtitle:`${a.nb_fan ?? 0} фанатов`, cover:a.picture_medium, view:{ type:"artist", name:a.name } }));
+    const tracks = remoteTracks.map((t): Item => { const title = typeof t.title === "string" ? t.title : ""; const artist=t.artist?.name ?? ""; return { key:`deezer-track-${t.id}`, kind:"track", title, subtitle:artist, cover:t.album?.cover_medium, track:{ id:`spotify::${artist || "Неизвестный исполнитель"}::${title || "Без названия"}`, title: title || "Без названия", artist: artist || "Неизвестный исполнитель", album:t.album?.title ?? "", cover:t.album?.cover_medium ?? "", duration:t.duration ?? 0 } }; });
+    const artists = remoteArtists.map((a): Item => { const name = typeof a.name === "string" && a.name.trim() ? a.name : "Неизвестный исполнитель"; return { key:`deezer-artist-${a.id}`, kind:"artist", title:name, subtitle:`${a.nb_fan ?? 0} фанатов`, cover:a.picture_medium, view:{ type:"artist", name } }; });
     return [...tracks, ...artists];
   }, [remoteTracks, remoteArtists]);
 

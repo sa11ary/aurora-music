@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import clsx from "clsx";
 import { Music2 } from "lucide-react";
-import { fallbackPalette } from "../lib/colors";
+import { css, fallbackPalette } from "../lib/colors";
 
 interface CoverProps {
   src?: string | null;
@@ -66,7 +66,7 @@ export function Cover({
           className="flex h-full w-full items-center justify-center"
           style={{
             background: `linear-gradient(145deg, ${palette
-              .map((color) => `rgb(${color[0]},${color[1]},${color[2]})`)
+              .map((color) => css(color))
               .join(", ")})`,
           }}
         >

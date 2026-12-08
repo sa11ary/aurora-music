@@ -12,6 +12,8 @@ import { Equalizer } from "./Equalizer";
 export function QueuePanel() {
   const player = usePlayer();
   const activeRef = useRef<HTMLDivElement | null>(null);
+  const queue = Array.isArray(player.queue) ? player.queue : [];
+  const upNextQueue = Array.isArray(player.upNextQueue) ? player.upNextQueue : [];
 
   useEffect(() => {
     if (!player.isQueueOpen) return;
@@ -44,7 +46,7 @@ export function QueuePanel() {
               <div className="flex items-center gap-2">
                 <ListMusic className="h-4 w-4 text-white/45" />
                 <span className="text-[13px] font-semibold text-white/85">Очередь</span>
-                <span className="text-[11px] text-white/30">{player.queue.length}</span>
+                <span className="text-[11px] text-white/30">{queue.length}</span>
               </div>
               <motion.button
                 type="button"
@@ -60,13 +62,13 @@ export function QueuePanel() {
 
             <div className="scroll-area flex-1 overflow-y-auto px-2.5 py-2">
 
-              {player.upNextQueue.length > 0 && (
+              {upNextQueue.length > 0 && (
                 <div className="mb-2">
                   <div className="mb-1 flex items-center justify-between px-1.5">
                     <span className="text-[10px] font-semibold uppercase tracking-[0.14em] text-white/40">Далее в очереди</span>
                     <button type="button" onClick={() => player.clearUpNext()} className="text-[10px] text-white/40 hover:text-white/80">Очистить</button>
                   </div>
-                  {player.upNextQueue.map((t, i) => (
+                  {upNextQueue.map((t, i) => (
                     <div key={`upnext-${t.id}-${i}`} className="flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 hover:bg-white/[0.05]">
                       <span className="min-w-0 truncate text-[12px] text-white/80">{t.title} · <ArtistLinks artist={t.artist} title={t.title} /></span>
                       <button type="button" aria-label="Удалить" onClick={() => player.removeUpNext(i)} className="text-white/40 hover:text-white/80">✕</button>
@@ -76,7 +78,7 @@ export function QueuePanel() {
               )}
 
               <div className="px-1.5 pb-1 text-[10px] font-semibold uppercase tracking-[0.14em] text-white/40">Дальше из плейлиста</div>
-              {player.queue.length === 0 && (
+              {queue.length === 0 && (
                 <div className="px-4 py-10 text-center">
                   <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-white/[0.04] text-white/30">
                     <Play className="h-5 w-5" />
@@ -88,7 +90,7 @@ export function QueuePanel() {
                 </div>
               )}
 
-              {player.queue.map((track, index) => {
+              {queue.map((track, index) => {
                 const active = index === player.index;
                 return (
                   <motion.div

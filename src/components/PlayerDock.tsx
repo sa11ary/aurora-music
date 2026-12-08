@@ -46,7 +46,8 @@ export function PlayerDock() {
   const [hovering, setHovering] = useState(false);
 
   const hasTrack = Boolean(player.track);
-  const accent = player.palette[0] ?? [255, 55, 95];
+  const palette = Array.isArray(player.palette) ? player.palette : [];
+  const accent = palette[0] ?? [255, 55, 95];
   const total = duration || player.track?.duration || 0;
   // Never render `5:00 из 3:00` while the fade swaps channels.
   const shown = total > 0 ? Math.min(progress, total) : progress;

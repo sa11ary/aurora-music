@@ -10,8 +10,8 @@ const FEATURE_RE = /[\(\[]\s*(?:feat\.?|ft\.?|with|prod\.?|при\s+уч\.?)\s*(
 const TRAILING_FEATURE_RE = /\s+(?:feat\.?|ft\.?|with)\s+(.+)$/i;
 const SPLIT_RE = /\s*(?:,|&|\bfeat\.?\b|\bft\.?\b|\s[x×]\s)\s*/i;
 
-function stripNoise(raw: string): string {
-  let s = raw.trim();
+function stripNoise(raw: string | null | undefined): string {
+  let s = (raw ?? "").trim();
   // "Artist - Topic", "Artist - VEVO", "Artist Official"
   s = s.replace(/\s*[-–—]\s*(topic|vevo|official(?:\s+(?:video|audio|channel))?)\s*$/i, "");
   s = s.replace(/\s+(?:vevo|topic)\s*$/i, "");
@@ -34,7 +34,7 @@ function pushUnique(out: string[], seen: Set<string>, raw: string) {
 /** Один «главный» исполнитель — для карточки артиста и запросов к API. */
 export function primaryArtist(artistRaw: string | null | undefined, titleRaw?: string | null): string {
   const names = parseTrackArtists(artistRaw ?? "", titleRaw ?? "");
-  return names[0] ?? stripNoise(artistRaw ?? "");
+  return names[0] || stripNoise(artistRaw ?? "") || "Неизвестный исполнитель";
 }
 
 /** Все исполнители трека в порядке появления, без дублей. */

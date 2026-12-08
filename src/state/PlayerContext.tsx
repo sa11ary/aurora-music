@@ -203,8 +203,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   // normal order when Shuffle is turned off, starting from the current track.
   const originalQueueRef = useRef<Track[]>([]);
   const setQueue = useCallback((value: Track[]) => {
-    queueRef.current = value;
-    setQueueState(value);
+    const safeValue = Array.isArray(value) ? value : [];
+    queueRef.current = safeValue;
+    setQueueState(safeValue);
   }, []);
 
   const [index, setIndexState] = useState(-1);
@@ -263,9 +264,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const [palette, setPaletteState] = useState<RGB[]>(() => fallbackPalette("aurora"));
   const paletteRef = useRef(palette);
   paletteRef.current = palette;
-  const setPalette = useCallback((value: RGB[]) => {
-    paletteRef.current = value;
-    setPaletteState(value);
+  const setPalette = useCallback((value: RGB[] | undefined | null) => {
+    const incoming = Array.isArray(value) ? value : [];
+    const safeValue = incoming.length > 0 ? incoming : fallbackPalette("aurora");
+    paletteRef.current = safeValue;
+    setPaletteState(safeValue);
   }, []);
 
   const [isQueueOpen, setQueueOpen] = useState(false);
@@ -359,7 +362,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       gainInactive.gain.setValueAtTime(0, ctx.currentTime);
     }
 
-    api.palette(nextTrack.cover).then((colors)=>{ if(loadToken.current===token && colors.length>0) setPalette(colors); }).catch(()=>undefined);
+    api.palette(nextTrack.cover).then((colors)=>{ if(loadToken.current===token && Array.isArray(colors) && colors.length>0) setPalette(colors); }).catch(()=>undefined);
     api.mediaMetadata({ title:nextTrack.title, artist:nextTrack.artist, album:nextTrack.album, cover:nextTrack.cover, durationMs:Math.round((nextTrack.duration||0)*1000) }).catch(()=>undefined);
 
     try {
@@ -452,7 +455,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       api
         .palette(nextTrack.cover)
         .then((colors) => {
-          if (loadToken.current === token && colors.length > 0) setPalette(colors);
+          if (loadToken.current === token && Array.isArray(colors) && colors.length > 0) setPalette(colors);
         })
         .catch(() => undefined);
 

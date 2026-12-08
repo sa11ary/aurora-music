@@ -5,9 +5,9 @@ import { CopyCheck, Stethoscope, Trash2, Wrench, X } from "lucide-react";
 import { api } from "../lib/api";
 import type { Track } from "../types";
 
-function cleanTitle(raw:string):string{ let s=raw.replace(/\[[^\]]*\]/g,"").replace(/\([^)]*\)/g,""); for(const m of ["official video","official music video","lyrics","audio","feat.","ft.","remastered","radio edit","single version","explicit"]){ const i=s.toLowerCase().indexOf(m); if(i>=0){s=s.slice(0,i);} } s=s.replace(/\b(feat\.|ft\.)\b.*$/i,""); return s.trim().replace(/\s+/g," "); }
-function norm(s:string):string{ return s.toLowerCase().trim().replace(/\s+/g," "); }
-function matchKey(t:Track):string{ return `${norm(t.artist)}::${norm(cleanTitle(t.title))}`; }
+function cleanTitle(raw:string | null | undefined):string{ let s=(raw ?? "").replace(/\[[^\]]*\]/g,"").replace(/\([^)]*\)/g,""); for(const m of ["official video","official music video","lyrics","audio","feat.","ft.","remastered","radio edit","single version","explicit"]){ const i=s.toLowerCase().indexOf(m); if(i>=0){s=s.slice(0,i);} } s=s.replace(/\b(feat\.|ft\.)\b.*$/i,""); return s.trim().replace(/\s+/g," "); }
+function norm(s:string | null | undefined):string{ return (s ?? "").toLowerCase().trim().replace(/\s+/g," "); }
+function matchKey(t:Track | null | undefined):string{ return `${norm(t?.artist)}::${norm(cleanTitle(t?.title))}`; }
 function dupKey(t:Track):string{ return matchKey(t); }
 
 interface DuplicateGroup { key:string; items:Track[] }

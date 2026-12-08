@@ -3,8 +3,15 @@ import type { RGB } from "../types";
 import { rgba } from "../lib/colors";
 import { useDocumentHidden } from "../lib/useDocumentHidden";
 
-export function AmbientBackground({ palette }: { palette: RGB[] }) {
-  const [primary, secondary, tertiary] = palette;
+const FALLBACK_PRIMARY: RGB = [255, 55, 95];
+const FALLBACK_SECONDARY: RGB = [126, 72, 220];
+const FALLBACK_TERTIARY: RGB = [30, 130, 160];
+
+export function AmbientBackground({ palette }: { palette: RGB[] | undefined | null }) {
+  const safePalette = Array.isArray(palette) ? palette : [];
+  const primary = safePalette[0] ?? FALLBACK_PRIMARY;
+  const secondary = safePalette[1] ?? primary ?? FALLBACK_SECONDARY;
+  const tertiary = safePalette[2] ?? safePalette[0] ?? FALLBACK_TERTIARY;
   // Pause infinite animations when window hidden/unfocused to save GPU.
   const hidden = useDocumentHidden();
 

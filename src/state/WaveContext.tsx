@@ -213,10 +213,15 @@ export function WaveProvider({ children }: { children: ReactNode }) {
 
   const [waveColor, waveColor2] = useMemo(() => {
     const mood = MOOD_COLORS[filters.mood];
-    const palette = player.palette?.[0];
-    const palette2 = player.palette?.[1] ?? player.palette?.[0];
-    const trackColor = palette ? `rgb(${palette[0]},${palette[1]},${palette[2]})` : "#ff8fa6";
-    const trackColor2 = palette2 ? `rgb(${palette2[0]},${palette2[1]},${palette2[2]})` : trackColor;
+    const paletteArr = Array.isArray(player.palette) ? player.palette : [];
+    const palette = paletteArr[0];
+    const palette2 = paletteArr[1] ?? paletteArr[0];
+    const trackColor = palette && palette[0] != null && palette[1] != null && palette[2] != null
+      ? `rgb(${palette[0]},${palette[1]},${palette[2]})`
+      : "#ff8fa6";
+    const trackColor2 = palette2 && palette2[0] != null && palette2[1] != null && palette2[2] != null
+      ? `rgb(${palette2[0]},${palette2[1]},${palette2[2]})`
+      : trackColor;
     return mood ?? [trackColor, trackColor2];
   }, [filters.mood, player.palette]);
 

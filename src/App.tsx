@@ -98,6 +98,18 @@ function Shell() {
     return () => { active = false; unlistenSync?.(); unlistenYt?.(); };
   }, [toast]);
 
+  useEffect(() => {
+    const onRecover = () => {
+      backRef.current = [];
+      setView({ type: "home" });
+      setSpotlightOpen(false);
+      setSettingsOpen(false);
+      player.setQueueOpen(false);
+    };
+    window.addEventListener("aurora:recover", onRecover);
+    return () => window.removeEventListener("aurora:recover", onRecover);
+  }, [player, setSettingsOpen]);
+
   const key =
     view.type === "playlist" ? `playlist-${view.id}` : view.type;
 

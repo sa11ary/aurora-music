@@ -29,8 +29,8 @@ export function Home({ onOpenPlaylist }: HomeProps) {
   const player = usePlayer();
   const toast = useToast();
 
-  const playlists = library?.playlists ?? [];
-  const liked = library?.liked ?? [];
+  const playlists = Array.isArray(library?.playlists) ? library.playlists : [];
+  const liked = Array.isArray(library?.liked) ? library.liked : [];
   const featured = playlists[0];
 
   const playTracks = (tracks: Track[], shuffle = false) => {
@@ -70,7 +70,7 @@ export function Home({ onOpenPlaylist }: HomeProps) {
             </div>
             <h1 className="mt-1.5 text-[32px] font-bold leading-tight tracking-[-0.035em] text-white">
               {status?.channelTitle
-                ? `${greeting()}, ${status.channelTitle.split(" ")[0]}`
+                ? `${greeting()}, ${(status.channelTitle.trim().split(/\s+/)[0] ?? "")}`
                 : "Ваша музыка здесь"}
             </h1>
             <p className="mt-1 text-[13px] text-white/45">

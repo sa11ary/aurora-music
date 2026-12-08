@@ -1,11 +1,34 @@
 import type { RGB } from "../types";
 
-export function rgba(color: RGB, alpha: number): string {
-  return `rgba(${color[0]}, ${color[1]}, ${color[2]}, ${alpha})`;
+const FALLBACK_RGB: [number, number, number] = [255, 55, 95];
+
+function safeRgb(color: unknown, fallback: [number, number, number] = FALLBACK_RGB): [number, number, number] {
+  if (!Array.isArray(color) || color.length === 0) return [...fallback];
+  const n = (value: unknown, fallbackValue: number) => {
+    const numeric = Number(value);
+    return Number.isFinite(numeric) ? numeric : fallbackValue;
+  };
+  return [n(color[0], fallback[0]), n(color[1], fallback[1] ?? fallback[0]), n(color[2], fallback[2] ?? fallback[0])];
 }
 
-export function css(color: RGB): string {
-  return `rgb(${color[0]}, ${color[1]}, ${color[2]})`;
+export function rgba(color: RGB | undefined | null, alpha: number): string {
+  const [r, g, b] = safeRgb(color);
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+
+export function css(color: RGB | undefined | null): string {
+  const [r, g, b] = safeRgb(color);
+  return `rgb(${r}, ${g}, ${b})`;
+}
+
+function hashString(value: string | undefined | null): number {
+  const text = String(value ?? "");
+  let hash = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    hash = (hash << 5) - hash + text.charCodeAt(i);
+    hash |= 0;
+  }
+  return Math.abs(hash);
 }
 
 function hslToRgb(h: number, s: number, l: number): RGB {
@@ -31,16 +54,7 @@ function hslToRgb(h: number, s: number, l: number): RGB {
   ];
 }
 
-function hashString(value: string): number {
-  let hash = 0;
-  for (let i = 0; i < value.length; i += 1) {
-    hash = (hash << 5) - hash + value.charCodeAt(i);
-    hash |= 0;
-  }
-  return Math.abs(hash);
-}
-
-export function fallbackPalette(seed: string): RGB[] {
+export function fallbackPalette(seed: string | undefined | null): RGB[] {
   const hash = hashString(seed);
   const hue = hash % 360;
   return [

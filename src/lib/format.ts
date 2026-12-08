@@ -38,9 +38,8 @@ export function greeting(): string {
   return "Доброй ночи";
 }
 
-export function initials(value: string): string {
-  const clean = value.trim();
-  if (!clean) return "AM";
+export function initials(value: string | null | undefined): string {
+  const clean = String(value ?? "").trim(); if (!clean) return "A";
   return clean
     .split(/\s+/)
     .slice(0, 2)

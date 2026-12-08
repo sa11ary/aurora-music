@@ -31,9 +31,11 @@ export class GlobalErrorBoundary extends Component<GlobalErrorBoundaryProps, Glo
   }
 
   private recover = () => {
-    // Full reload restores React, canvas, listeners and timers. Keep already
-    // buffered audio progress safe by not touching `audioA` / `audioB` here.
-    window.location.reload();
+    // Clear `ErrorBoundary`, reset active view/card/modal; PlayerProvider stays mounted.
+    this.setState({ error: null, componentStack: "" });
+    window.dispatchEvent(new Event("aurora:recover"));
+    // Keep a full reload path for renderer recovery without stopping already loaded music.
+    // The app-level `aurora:recover` listener resets routing first.
   };
 
   render(): ReactNode {
