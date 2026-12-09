@@ -75,20 +75,21 @@ export function loadTrackMeta(artist: string, title: string): Promise<TrackMeta>
   if (running) return running;
   const failed = failedAt.get(key);
   if (failed && Date.now() - failed < RETRY_AFTER_MS) {
-    return Promise.resolve({ album: "", artists: [] });
+    return Promise.resolve({ album: "", artists: [], cover: "" });
   }
   const job = enqueue(() => api.trackMetadata(a, t))
     .then((meta) => {
       const safe: TrackMeta = {
         album: typeof meta?.album === "string" ? meta.album : "",
         artists: Array.isArray(meta?.artists) ? meta.artists.filter((n): n is string => typeof n === "string" && n.trim().length > 0) : [],
+        cover: typeof meta?.cover === "string" ? meta.cover : "",
       };
       publish(key, safe);
       return safe;
     })
     .catch(() => {
       failedAt.set(key, Date.now());
-      return { album: "", artists: [] } as TrackMeta;
+      return { album: "", artists: [], cover: "" } as TrackMeta;
     })
     .finally(() => { inflight.delete(key); });
   inflight.set(key, job);

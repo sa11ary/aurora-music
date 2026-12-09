@@ -211,7 +211,10 @@ fn track_from_video(video: &Value) -> Option<Track> {
         title: clean_title(title),
         artist,
         album: String::new(),
-        cover: cover_for(&id),
+        cover: {
+            let cover = best_thumb(&snippet["thumbnails"]);
+            if cover.is_empty() { cover_for(&id) } else { cover }
+        },
         duration,
         ..Default::default()
     })
@@ -241,7 +244,10 @@ fn track_from_playlist_item(item: &Value) -> Option<Track> {
         title: clean_title(title),
         artist,
         album: String::new(),
-        cover: cover_for(&id),
+        cover: {
+            let cover = best_thumb(&snippet["thumbnails"]);
+            if cover.is_empty() { cover_for(&id) } else { cover }
+        },
         duration: 0,
         // `item.id` (playlistItem id) needed to DELETE from a playlist; differs from videoId.
         playlist_item_id: item["id"].as_str().map(|s| s.to_string()),

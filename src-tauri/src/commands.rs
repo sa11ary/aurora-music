@@ -430,7 +430,8 @@ pub fn set_crossfade(
 // ---- Lazy real album titles (`album_cache.json`, Deezer, no YouTube quota) ----
 
 fn album_cache_path(state: &AppState) -> std::path::PathBuf {
-    state.auth_path.with_file_name("album_cache.json")
+    // v2: the 0.2.0 file could contain albums of similar-but-different songs.
+    state.auth_path.with_file_name("album_cache_v2.json")
 }
 fn read_album_cache(state: &AppState) -> std::collections::HashMap<String, String> {
     std::fs::read_to_string(album_cache_path(state))
@@ -466,16 +467,25 @@ pub async fn album_for_track(
     }
     let q = format!("{artist} {clean}");
     let enc: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
-    let url = format!("https://api.deezer.com/search?q={enc}&limit=1");
+    let url = format!("https://api.deezer.com/search?q={enc}&limit=5");
     let mut out = String::new();
     if let Ok(res) = state.http.get(url).send().await {
         if let Ok(j) = res.json::<serde_json::Value>().await {
-            out = j["data"]
-                .as_array()
-                .and_then(|a| a.first())
-                .and_then(|x| x["album"]["title"].as_str())
-                .unwrap_or_default()
-                .to_string();
+            if let Some(items) = j["data"].as_array() {
+                // Only the same song by the same artist may supply a title.
+                let hit = items.iter().find(|item| {
+                    metadata_artist_matches(
+                        item["artist"]["name"].as_str().unwrap_or_default(),
+                        &artist,
+                    ) && metadata_title_matches(
+                        item["title"].as_str().unwrap_or_default(),
+                        &title,
+                    )
+                });
+                if let Some(hit) = hit {
+                    out = hit["album"]["title"].as_str().unwrap_or_default().to_string();
+                }
+            }
         }
     }
     let mut cache = read_album_cache(&state);
@@ -497,6 +507,9 @@ pub async fn album_for_track(
 pub struct TrackMeta {
     pub album: String,
     pub artists: Vec<String>,
+    /// Square album artwork resolved from Deezer / iTunes with a strict
+    /// artist + title match. Empty when nothing could be verified.
+    pub cover: String,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Default)]
@@ -504,11 +517,15 @@ pub struct TrackMeta {
 struct TrackMetaEntry {
     album: String,
     artists: Vec<String>,
+    cover: String,
     at: i64,
 }
 
+/// `metadata_cache.json` shipped wrong artist lists / covers in 0.2.0 (lookups
+/// accepted the first search hit), so 0.2.1+ writes a fresh file instead of
+/// trusting stale entries for the next 180 days.
 fn metadata_cache_path(state: &AppState) -> std::path::PathBuf {
-    state.auth_path.with_file_name("metadata_cache.json")
+    state.auth_path.with_file_name("metadata_cache_v2.json")
 }
 
 /// One in-memory store for the whole process: rows / dock / queue / wave can
@@ -578,7 +595,7 @@ fn clean_artist_token(raw: &str) -> String {
     let mut s = collapse_spaces(raw);
     let lower = s.to_lowercase();
     for lead in [
-        "feat.", "feat ", "ft.", "ft ", "featuring ", "with ", "prod. ", "prod ",
+        "feat.", "feat ", "ft.", "ft ", "featuring ", "prod. ", "prod ",
         "при уч. ", "при уч ", "уч. ", "уч ", "official ", "audio ", "video ",
     ] {
         if lower.starts_with(lead) {
@@ -600,30 +617,59 @@ fn clean_artist_token(raw: &str) -> String {
     .to_string()
 }
 
-/// Split `"A, B & C feat. D при уч. E"` into individual artist tokens.
-fn split_artist_tokens(raw: &str) -> Vec<String> {
+/// Split an artist string into tokens.
+///
+/// `loose = false` is used for *names*: the artist field of a video is one
+/// uploader name, and `Simon & Garfunkel` / `Tyler, The Creator` must stay
+/// intact. `loose = true` is used for explicit feature lists
+/// (`"A, B & C feat. D"`) where commas and ampersands really are separators.
+fn split_artist_tokens(raw: &str, loose: bool) -> Vec<String> {
     let chars: Vec<char> = raw.chars().collect();
     let mut tokens: Vec<String> = Vec::new();
     let mut current = String::new();
     let mut i = 0usize;
     while i < chars.len() {
         let c = chars[i];
-        if matches!(c, ',' | '&' | '×' | ';' | '/' | '|') {
+        let separator = if loose {
+            matches!(c, ',' | '&' | '×' | ';' | '|')
+        } else {
+            matches!(c, '×' | ';' | '|')
+        };
+        if separator {
             tokens.push(std::mem::take(&mut current));
             i += 1;
             continue;
         }
+        if c == '+' || c == '/' {
+            let previous_space = i == 0 || chars[i - 1].is_whitespace();
+            let next_space = i + 1 >= chars.len() || chars[i + 1].is_whitespace();
+            // `Florence + the Machine` is one name; a `+` only separates loose
+            // feature lists. `AC/DC` is protected by the space requirement.
+            if previous_space && next_space && (loose || c == '/') {
+                tokens.push(std::mem::take(&mut current));
+                i += 1;
+                continue;
+            }
+        }
         if c.is_whitespace() {
             let rest: String = chars[i..].iter().collect();
             let lower = rest.to_lowercase();
+            // `feat.` / `ft.` / `vs.` are matched with their trailing dot, so
+            // `A feat. B` splits exactly like `A feat B`.
+            let mut candidates: Vec<&str> = vec![
+                " featuring", " feat.", " feat", " ft.", " ft", " with", " vs.", " vs", " versus",
+                " при уч.", " при уч", " уч.", " уч", " /",
+            ];
+            if loose {
+                candidates.extend([" x", " +"]);
+            }
             let mut matched = 0usize;
-            for sep in [
-                " featuring", " feat", " ft", " при уч", " уч", " x",
-            ] {
-                if lower.starts_with(sep) {
-                    matched = sep.chars().count();
-                    break;
-                }
+            for sep in candidates {
+                if !lower.starts_with(sep) { continue; }
+                let after = i + sep.chars().count();
+                if after < chars.len() && !chars[after].is_whitespace() { continue; }
+                matched = sep.chars().count();
+                break;
             }
             if matched > 0 {
                 tokens.push(std::mem::take(&mut current));
@@ -638,8 +684,13 @@ fn split_artist_tokens(raw: &str) -> Vec<String> {
     tokens
 }
 
-fn merge_artist(out: &mut Vec<String>, seen: &mut std::collections::HashSet<String>, raw: &str) {
-    for token in split_artist_tokens(raw) {
+fn merge_artist_ex(
+    out: &mut Vec<String>,
+    seen: &mut std::collections::HashSet<String>,
+    raw: &str,
+    loose: bool,
+) {
+    for token in split_artist_tokens(raw, loose) {
         let name = clean_artist_token(&token);
         if name.is_empty() {
             continue;
@@ -647,16 +698,32 @@ fn merge_artist(out: &mut Vec<String>, seen: &mut std::collections::HashSet<Stri
         let lower = name.to_lowercase();
         if matches!(
             lower.as_str(),
-            "feat" | "ft" | "featuring" | "with" | "prod" | "при" | "уч" | "official" | "audio" | "video"
+            "feat" | "ft" | "featuring" | "with" | "vs" | "versus" | "prod" | "при" | "уч" | "official" | "audio" | "video" | "x"
         ) {
             continue;
         }
-        let key = lower.trim().to_string();
+        let key = lower
+            .trim()
+            .replace(['.', ',', ';', '&', '×'], "")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
         if key.is_empty() || !seen.insert(key) {
             continue;
         }
         out.push(name);
     }
+}
+
+/// Authoritative names (Deezer / iTunes / uploader): one name per token, so
+/// commas and ampersands inside a single name are preserved.
+fn merge_artist(out: &mut Vec<String>, seen: &mut std::collections::HashSet<String>, raw: &str) {
+    merge_artist_ex(out, seen, raw, false);
+}
+
+/// Explicit feature lists (`feat. X & Y`, `при уч. Z, W`): loose splitting.
+fn merge_artist_list(out: &mut Vec<String>, seen: &mut std::collections::HashSet<String>, raw: &str) {
+    merge_artist_ex(out, seen, raw, true);
 }
 
 /// Featured artists inside `Song (feat. X) [ft. Y]` and trailing `feat. Z`.
@@ -668,9 +735,10 @@ fn merge_title_features(out: &mut Vec<String>, seen: &mut std::collections::Hash
         let inner = &title[start + 1..start + close_rel];
         let lower = inner.to_lowercase();
         if lower.contains("feat") || lower.contains("ft.") || lower.contains("with")
+            || lower.contains("featuring") || lower.contains("vs") || lower.contains("versus")
             || lower.contains("при уч") || lower.contains("уч.")
         {
-            merge_artist(out, seen, inner);
+            merge_artist_list(out, seen, inner);
         }
         idx = start + close_rel + 1;
         if idx >= title.len() {
@@ -678,42 +746,124 @@ fn merge_title_features(out: &mut Vec<String>, seen: &mut std::collections::Hash
         }
     }
     let lower = title.to_lowercase();
-    for marker in [" feat. ", " feat ", " ft. ", " ft ", " featuring ", " при уч. ", " при уч ", " уч. ", " уч "] {
+    // `with` is only trusted inside brackets: «Dancing with Myself» must not
+    // invent a featured artist called «Myself».
+    for marker in [" feat. ", " feat ", " ft. ", " ft ", " featuring ", " vs. ", " vs ", " versus ", " при уч. ", " при уч ", " уч. ", " уч "] {
         if let Some(pos) = lower.rfind(marker) {
             let tail = &title[pos + marker.len()..];
             // Stop at a bracket / dash that likely starts a suffix, not an artist.
             let tail = tail.split(['(', '[', ')', ']']).next().unwrap_or(tail);
-            merge_artist(out, seen, tail);
+            merge_artist_list(out, seen, tail);
         }
     }
+}
+
+fn metadata_artist_matches(actual: &str, query: &str) -> bool {
+    if actual.trim().is_empty() || query.trim().is_empty() {
+        return false;
+    }
+    fn normalize(value: &str) -> String {
+        let mut text = value.trim().to_lowercase();
+        // Drop uploader noise so `A - Topic` / `A VEVO` / `A Official` match `A`.
+        for suffix in [" - topic", " topic", " vevo", " official video", " official audio", " official"] {
+            if text.ends_with(suffix) {
+                text.truncate(text.len() - suffix.len());
+            }
+        }
+        text.split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty() && !matches!(*word, "topic" | "vevo" | "official" | "music"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+    let wanted_names = artist_names_for_metadata(query)
+        .into_iter()
+        .chain([query.to_string()])
+        .map(|name| normalize(&name))
+        .filter(|name| !name.is_empty())
+        .collect::<Vec<_>>();
+    let actual_names = artist_names_for_metadata(actual)
+        .into_iter()
+        .chain([actual.to_string()])
+        .map(|name| normalize(&name))
+        .filter(|name| !name.is_empty())
+        .collect::<Vec<_>>();
+    actual_names
+        .iter()
+        .any(|actual_name| wanted_names.iter().any(|wanted| actual_name == wanted))
+}
+
+/// Individual names of a (possibly multi-artist) string, used only for
+/// matching search results. Uses the same loose separators as feature lists.
+fn artist_names_for_metadata(value: &str) -> Vec<String> {
+    split_artist_tokens(value, true)
+        .into_iter()
+        .map(|part| clean_artist_token(&part))
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+fn metadata_title_matches(actual: &str, wanted: &str) -> bool {
+    let wanted = crate::ytdlp::clean_track_title(wanted);
+    let actual = crate::ytdlp::clean_track_title(actual);
+    actual.trim().to_lowercase() == wanted.trim().to_lowercase()
+}
+
+fn square_deezer_cover(item: &serde_json::Value) -> String {
+    for key in ["cover_xl", "cover_big", "cover_medium"] {
+        if let Some(url) = item["album"][key].as_str() {
+            let url = url.trim();
+            if !url.is_empty() {
+                return url.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn square_itunes_cover(item: &serde_json::Value) -> String {
+    let url = item["artworkUrl100"].as_str().unwrap_or_default().trim();
+    if url.is_empty() {
+        return String::new();
+    }
+    // 100x100bb.jpg -> 600x600bb.jpg (square, hi-dpi friendly).
+    url.replace("100x100", "600x600")
 }
 
 async fn deezer_meta_lookup(
     state: &AppState,
     artist: &str,
     title: &str,
-) -> (String, Vec<String>) {
+) -> (String, Vec<String>, String) {
     let clean = crate::ytdlp::clean_track_title(title);
     let q = format!("{artist} {clean}");
     let enc: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
-    let url = format!("https://api.deezer.com/search?q={enc}&limit=1");
+    let url = format!("https://api.deezer.com/search?q={enc}&limit=5");
     let mut album = String::new();
     let mut artists: Vec<String> = Vec::new();
+    let mut cover = String::new();
     let mut seen = std::collections::HashSet::new();
     let request = state.http.get(url).send();
     let Ok(Ok(res)) = tokio::time::timeout(Duration::from_secs(4), request).await else {
-        return (album, artists);
+        return (album, artists, cover);
     };
     if !res.status().is_success() {
-        return (album, artists);
+        return (album, artists, cover);
     }
     let Ok(Ok(json)) = tokio::time::timeout(Duration::from_secs(4), res.json::<serde_json::Value>()).await else {
-        return (album, artists);
+        return (album, artists, cover);
     };
-    let Some(first) = json["data"].as_array().and_then(|a| a.first()) else {
-        return (album, artists);
+    let results = json["data"].as_array().cloned().unwrap_or_default();
+    let result_artist = |item: &serde_json::Value| item["artist"]["name"].as_str().unwrap_or_default().to_string();
+    let result_title = |item: &serde_json::Value| item["title"].as_str().unwrap_or_default().to_string();
+    let Some(first) = results.iter().find(|item| {
+        metadata_artist_matches(&result_artist(item), artist) && metadata_title_matches(&result_title(item), title)
+    }) else {
+        // No verified matching song: keep only original artist; never inject
+        // contributors / title features / artwork from a random similar result.
+        return (album, artists, cover);
     };
     album = first["album"]["title"].as_str().unwrap_or_default().to_string();
+    cover = square_deezer_cover(first);
     if let Some(name) = first["artist"]["name"].as_str() {
         merge_artist(&mut artists, &mut seen, name);
     }
@@ -727,44 +877,54 @@ async fn deezer_meta_lookup(
     if let Some(t) = first["title"].as_str() {
         merge_title_features(&mut artists, &mut seen, t);
     }
-    (album, artists)
+    (album, artists, cover)
 }
 
 async fn itunes_meta_lookup(
     state: &AppState,
     artist: &str,
     title: &str,
-) -> (String, Vec<String>) {
+) -> (String, Vec<String>, String) {
     let clean = crate::ytdlp::clean_track_title(title);
     let q = format!("{artist} {clean}");
     let enc: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
     let url = format!(
-        "https://itunes.apple.com/search?term={enc}&country=ru&media=music&entity=song&limit=3"
+        "https://itunes.apple.com/search?term={enc}&country=ru&media=music&entity=song&limit=5"
     );
     let mut album = String::new();
     let mut artists: Vec<String> = Vec::new();
+    let mut cover = String::new();
     let mut seen = std::collections::HashSet::new();
     let request = state.http.get(url).send();
     let Ok(Ok(res)) = tokio::time::timeout(Duration::from_secs(4), request).await else {
-        return (album, artists);
+        return (album, artists, cover);
     };
     if !res.status().is_success() {
-        return (album, artists);
+        return (album, artists, cover);
     }
     let Ok(Ok(json)) = tokio::time::timeout(Duration::from_secs(4), res.json::<serde_json::Value>()).await else {
-        return (album, artists);
+        return (album, artists, cover);
     };
-    let Some(first) = json["results"].as_array().and_then(|a| a.first()) else {
-        return (album, artists);
+    let results = json["results"].as_array().cloned().unwrap_or_default();
+    let result_artist = |item: &serde_json::Value| item["artistName"].as_str().unwrap_or_default().to_string();
+    let result_title = |item: &serde_json::Value| item["trackName"].as_str().unwrap_or_default().to_string();
+    // Only trust a result that actually is the same song by the same artist;
+    // iTunes happily returns similar tracks for the same query.
+    let Some(first) = results.iter().find(|item| {
+        metadata_artist_matches(&result_artist(item), artist)
+            && metadata_title_matches(&result_title(item), title)
+    }) else {
+        return (album, artists, cover);
     };
     album = first["collectionName"].as_str().unwrap_or_default().to_string();
+    cover = square_itunes_cover(first);
     if let Some(name) = first["artistName"].as_str() {
         merge_artist(&mut artists, &mut seen, name);
     }
     if let Some(t) = first["trackName"].as_str() {
         merge_title_features(&mut artists, &mut seen, t);
     }
-    (album, artists)
+    (album, artists, cover)
 }
 
 #[tauri::command]
@@ -773,24 +933,50 @@ pub async fn track_metadata(
     artist: String,
     title: String,
 ) -> Result<TrackMeta, String> {
+    Ok(resolve_track_meta(&state, &artist, &title).await)
+}
+
+/// Square album artwork for a track, resolved with a strict artist + title
+/// match (Deezer first, iTunes second) and cached together with metadata.
+/// Empty string means "no verified artwork" — the caller keeps its own cover
+/// or shows the generated placeholder, never another track's image.
+#[tauri::command]
+pub async fn track_cover(
+    state: State<'_, AppState>,
+    artist: String,
+    title: String,
+) -> Result<String, String> {
+    Ok(resolve_track_meta(&state, &artist, &title).await.cover)
+}
+
+async fn resolve_track_meta(state: &AppState, artist: &str, title: &str) -> TrackMeta {
     if artist.trim().is_empty() || title.trim().is_empty() {
-        return Ok(TrackMeta::default());
+        return TrackMeta::default();
     }
+    let artist = artist.to_string();
+    let title = title.to_string();
     let key = meta_key(&artist, &title);
     let now = crate::state::now_unix();
-    if let Some(hit) = meta_get(&state, &key) {
+    if let Some(hit) = meta_get(state, &key) {
         let ttl = if hit.artists.len() > 1 || !hit.album.is_empty() { 180 * 86_400 } else { 7 * 86_400 };
-        if now.saturating_sub(hit.at) < ttl {
-            return Ok(TrackMeta { album: hit.album, artists: hit.artists });
+        // Entries without artwork are re-checked after a day: Deezer/iTunes
+        // catalogs grow, and a cached "nothing found" must not be permanent.
+        let fresh = now.saturating_sub(hit.at) < ttl;
+        let artwork_fresh = !hit.cover.is_empty() || now.saturating_sub(hit.at) < 86_400;
+        if fresh && artwork_fresh {
+            return TrackMeta { album: hit.album, artists: hit.artists, cover: hit.cover };
         }
     }
 
-    let (mut album, mut artists) = deezer_meta_lookup(&state, &artist, &title).await;
-    let needs_itunes = has_cyrillic(&artist) || has_cyrillic(&title) || artists.len() < 2;
+    let (mut album, mut artists, mut cover) = deezer_meta_lookup(state, &artist, &title).await;
+    let needs_itunes = cover.is_empty() || has_cyrillic(&artist) || has_cyrillic(&title) || artists.len() < 2;
     if needs_itunes {
-        let (it_album, it_artists) = itunes_meta_lookup(&state, &artist, &title).await;
+        let (it_album, it_artists, it_cover) = itunes_meta_lookup(state, &artist, &title).await;
         if album.trim().is_empty() {
             album = it_album;
+        }
+        if cover.trim().is_empty() {
+            cover = it_cover;
         }
         let mut merged = artists;
         for name in it_artists {
@@ -803,7 +989,7 @@ pub async fn track_metadata(
         artists = merged;
     }
     if album.trim().is_empty() {
-        album = read_album_cache(&state).get(&key).cloned().unwrap_or_default();
+        album = read_album_cache(state).get(&key).cloned().unwrap_or_default();
     }
 
     // Always keep the original (YouTube) artist first: Deezer's `data[0]` can
@@ -813,20 +999,16 @@ pub async fn track_metadata(
     let mut ordered: Vec<String> = Vec::new();
     merge_artist(&mut ordered, &mut seen, &artist);
     for name in artists {
-        let k = name.to_lowercase().trim().to_string();
-        if k.is_empty() || !seen.insert(k) {
-            continue;
-        }
-        ordered.push(name);
+        merge_artist(&mut ordered, &mut seen, &name);
     }
     artists = ordered;
 
     meta_upsert(
-        state.inner(),
+        state,
         key,
-        TrackMetaEntry { album: album.clone(), artists: artists.clone(), at: now },
+        TrackMetaEntry { album: album.clone(), artists: artists.clone(), cover: cover.clone(), at: now },
     );
-    Ok(TrackMeta { album, artists })
+    TrackMeta { album, artists, cover }
 }
 
 // ---- Local playlists (`%APPDATA%\com.aurora.music\local_playlists.json`) ----
@@ -1608,4 +1790,54 @@ pub async fn new_releases(
     force: Option<bool>,
 ) -> Result<Vec<crate::new_releases::ReleaseItem>, String> {
     crate::new_releases::new_releases(&state, &kind, force.unwrap_or(false)).await
+}
+
+#[cfg(test)]
+mod artist_tests {
+    use super::*;
+
+    fn names(raw: &str, loose: bool) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        merge_artist_ex(&mut out, &mut seen, raw, loose);
+        out
+    }
+
+    #[test]
+    fn band_names_stay_whole() {
+        assert_eq!(names("Simon & Garfunkel", false), vec!["Simon & Garfunkel".to_string()]);
+        assert_eq!(names("Tyler, The Creator", false), vec!["Tyler, The Creator".to_string()]);
+        assert_eq!(names("Florence + the Machine", false), vec!["Florence + the Machine".to_string()]);
+        assert_eq!(names("AC/DC", false), vec!["AC/DC".to_string()]);
+    }
+
+    #[test]
+    fn feature_lists_split_and_clean() {
+        assert_eq!(names("feat. A & B", true), vec!["A".to_string(), "B".to_string()]);
+        assert_eq!(names("A, B & C", true), vec!["A".to_string(), "B".to_string(), "C".to_string()]);
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        merge_artist(&mut out, &mut seen, "A feat. B");
+        assert_eq!(out, vec!["A".to_string(), "B".to_string()]);
+    }
+
+    #[test]
+    fn titles_do_not_invent_features_from_with() {
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        merge_title_features(&mut out, &mut seen, "Dancing with Myself");
+        assert!(out.is_empty(), "unexpected fits: {out:?}");
+        merge_title_features(&mut out, &mut seen, "Song (feat. B & C)");
+        assert_eq!(out, vec!["B".to_string(), "C".to_string()]);
+        assert_eq!(names("A - Topic", false), vec!["A".to_string()]);
+        assert_eq!(names("A VEVO", false), vec!["A".to_string()]);
+    }
+
+    #[test]
+    fn metadata_matching_is_strict_but_noise_tolerant() {
+        assert!(metadata_artist_matches("A - Topic", "A feat. B"));
+        assert!(!metadata_artist_matches("Other Artist", "A feat. B"));
+        assert!(metadata_title_matches("Song (feat. B)", "Song"));
+        assert!(!metadata_title_matches("Another Song", "Song"));
+    }
 }

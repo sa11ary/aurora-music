@@ -109,6 +109,8 @@ function TrackRowBase({
           src={track.cover}
           trackId={track.id}
           alt={track.title}
+          artist={track.artist}
+          title={track.title}
           className="h-10 w-10"
           rounded="rounded-[7px]"
           small

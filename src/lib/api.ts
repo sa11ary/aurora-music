@@ -63,6 +63,8 @@ export const api = {
   openUrl: (url: string) => invoke<void>("open_external", { url }),
   albumForTrack: (artist: string, title: string) => invoke<string>("album_for_track", { artist, title }),
   trackMetadata: (artist: string, title: string) => invoke<TrackMeta>("track_metadata", { artist, title }),
+  /** Verified square album artwork for a track ("" when no exact match). */
+  trackCover: (artist: string, title: string) => invoke<string>("track_cover", { artist, title }),
   smartPlaylists: () => invoke<Playlist[]>("smart_playlists"),
   smartCreatePlaylist: (rule: { name:string; days:number; minPlays:number; onlyLiked:boolean; artistFilter:string; limit:number; sort:string }) => invoke<Playlist>("smart_create_playlist", { name:rule.name, days:rule.days, min_plays:rule.minPlays, only_liked:rule.onlyLiked, artist_filter:rule.artistFilter, limit:rule.limit, sort:rule.sort }),
   smartPlaylistTracks: (playlistId: string) => invoke<Track[]>("smart_playlist_tracks", { id: playlistId }),
@@ -118,8 +120,8 @@ export interface WaveProfile {
 
 export interface UpdateInfo { hasUpdate: boolean; version: string; currentVersion: string; notes: string; downloadUrl: string | null; releaseUrl: string | null; }
 
-/** Full artists + album reconstructed from Deezer / Apple iTunes (RU) metadata. */
-export interface TrackMeta { album: string; artists: string[]; }
+/** Full artists + album + square artwork reconstructed from Deezer / Apple iTunes (RU). */
+export interface TrackMeta { album: string; artists: string[]; cover: string; }
 
 export function errorMessage(error: unknown): string {
   if (typeof error === "string") return error;
