@@ -554,10 +554,15 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       isCrossfadingRef.current = false;
       const wasA = audio === audioARef.current;
       activeChannelRef.current = wasA ? "A" : "B";
-      // Reset ONLY the inactive channel; never pause / touch `audio`, which is about to get `src`.
+      // Silence the OTHER channel first: it may still hold a fading tail from a
+      // previous crossfade.
       stopChannel(wasA ? audioBRef.current : audioARef.current);
       resetGains(activeChannelRef.current);
-      audio.currentTime = 0; // may still hold old `src`; harmless if empty
+      // Hard-stop the OUTGOING track BEFORE any `await`: pause it and drop its
+      // `src`, so it can neither keep playing nor restart at 0:00 while the new
+      // stream URL is being resolved (queue click, «Следующий», removal, etc.).
+      // `src` is assigned again below once the fresh stream arrives.
+      if (audio.src) stopChannel(audio);
       setLoading(true);
       setPlaying(true); // mark playing first; `isPlaying` sync must not `pause()` the new active channel
       setTrack(nextTrack);
@@ -989,6 +994,10 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       ]);
       const recs = await fetchSmartRecommendations({ playlist: source, seeds, taste, extraExcludedKeys: excluded });
       if (generation !== smartGenRef.current || shuffleModeRef.current !== "smart") return;
+      // The user may have clicked another track in the queue while recommendations
+      // were loading. That click is authoritative: never rebuild queue/index
+      // behind the track that is actually sounding (avoids `queue`/`index` drift).
+      if ((trackRef.current?.id ?? null) !== currentId) return;
       const batch = recs.slice(0, Math.max(1, Math.ceil(orderedSource.length / 3)));
 
       if (currentPlaylist) {
@@ -1103,6 +1112,13 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     (target: number) => {
       const currentQueue = queueRef.current;
       if (!currentQueue[target]) return;
+      // Queue click = hard track switch. Invalidate every in-flight resolve /
+      // play request synchronously, so an older stream can never win the race,
+      // then swap `index` + `track` in the SAME render: no intermediate frame
+      // with the old track and `position = 0`.
+      playRequestIdRef.current += 1;
+      playGenerationRef.current += 1; // Rust drops older yt-dlp resolutions
+      loadToken.current += 1; // cancels a pending crossfade completion
       if (target !== indexRef.current) pushHistory();
       setIndex(target);
       void loadAndPlay(currentQueue[target]);

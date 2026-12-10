@@ -1,6 +1,6 @@
 [package]
 name = "aurora-music"
-version = "0.2.1"
+version = "0.2.2"
 description = "Aurora Music — a native YouTube Music desktop player"
 authors = ["Aurora Music"]
 edition = "2021"

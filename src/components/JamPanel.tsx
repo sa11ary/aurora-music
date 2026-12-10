@@ -2,15 +2,20 @@ import { useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { Copy, Radio, Users, X } from "lucide-react";
 import { useJam } from "../state/JamContext";
+import { usePlayer } from "../state/PlayerContext";
 import { useToast } from "../state/ToastContext";
 
 export function JamPanel() {
   const jam = useJam();
+  const player = usePlayer();
   const toast = useToast();
   const [open, setOpen] = useState(false);
   const [joinCode, setJoinCode] = useState("");
   const [supaUrl, setSupaUrl] = useState(jam.supabaseUrl);
   const [supaKey, setSupaKey] = useState(jam.supabaseAnonKey);
+  // The queue panel slides over the bottom-right corner; the floating Jam pill
+  // must not stick out on top of it.
+  const hiddenByQueue = player.isQueueOpen;
 
   return (
     <>
@@ -18,9 +23,14 @@ export function JamPanel() {
       <motion.button
         type="button"
         aria-label="Aurora Jam"
+        aria-hidden={hiddenByQueue}
+        tabIndex={hiddenByQueue ? -1 : 0}
         onClick={() => setOpen(true)}
         whileHover={{ scale: 1.06 }}
         whileTap={{ scale: 0.94 }}
+        animate={{ opacity: hiddenByQueue ? 0 : 1, scale: hiddenByQueue ? 0.9 : 1 }}
+        transition={{ duration: 0.16, ease: "easeOut" }}
+        style={{ pointerEvents: hiddenByQueue ? "none" : "auto" }}
         className={"fixed bottom-[116px] right-4 z-[60] flex items-center gap-2 rounded-full px-3.5 py-2 text-[12px] font-semibold shadow-lg " + (jam.active ? "liquid-glass text-[#ff8fa6]" : "liquid-glass text-white/80")}
       >
         <Radio className="h-4 w-4" />
