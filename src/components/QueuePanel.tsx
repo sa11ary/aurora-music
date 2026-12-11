@@ -23,7 +23,7 @@ const PAST_VISIBLE = 5;
 const UPCOMING_VISIBLE = 50;
 const META_ROWS = 15;
 /** Floating `PlayerDock` height (86 px) + its 12 px inset + a small gap, so the
- *  queue footer never hides underneath the dock. */
+ *  panel ends above the dock instead of extending past the bottom bar. */
 const DOCK_CLEARANCE = 106;
 
 /** Smart rec: one click saves into the currently playing playlist; + -> ✓. */
@@ -171,13 +171,11 @@ export function QueuePanel() {
           position: "absolute",
           top: 0,
           right: 0,
-          bottom: 0,
+          // Stop above the floating PlayerDock so the panel never extends past
+          // the bottom bar; no extra bottom padding needed anymore.
+          bottom: DOCK_CLEARANCE,
           zIndex: 40,
           width: "min(380px, 88vw)",
-          // Reserve room for the floating PlayerDock: the glass surface still
-          // reaches the bottom edge (a clean join), but header/list/footer stay
-          // above the dock instead of hiding underneath it.
-          paddingBottom: DOCK_CLEARANCE,
           transform: open ? "translate3d(0, 0, 0)" : "translate3d(100%, 0, 0)",
           pointerEvents: open ? "auto" : "none",
           visibility: open ? "visible" : "hidden",
