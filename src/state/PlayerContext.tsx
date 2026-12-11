@@ -994,34 +994,59 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       ]);
       const recs = await fetchSmartRecommendations({ playlist: source, seeds, taste, extraExcludedKeys: excluded });
       if (generation !== smartGenRef.current || shuffleModeRef.current !== "smart") return;
-      // The user may have clicked another track in the queue while recommendations
-      // were loading. That click is authoritative: never rebuild queue/index
-      // behind the track that is actually sounding (avoids `queue`/`index` drift).
-      if ((trackRef.current?.id ?? null) !== currentId) return;
-      const batch = recs.slice(0, Math.max(1, Math.ceil(orderedSource.length / 3)));
+      
+      // Re-read live state after the await: the user may have clicked another
+      // track while recommendations were loading.
+      const liveQueue = queueRef.current.slice();
+      const liveTrack = trackRef.current;
+      const liveId = liveTrack?.id ?? null;
+      
+      if (liveId === currentId) {
+        // Common case: no drift, run existing branches unchanged
+        const batch = recs.slice(0, Math.max(1, Math.ceil(orderedSource.length / 3)));
 
-      if (currentPlaylist) {
-        // Rebuild the currently playing + remaining source in-place; preserve
-        // anything already heard before current. Current audio itself is untouched.
-        const rebuilt = buildSmartQueue(orderedSource, currentPlaylist, batch, playedPrefix[playedPrefix.length - 1] ?? null);
-        const nextQueue = [...playedPrefix, ...rebuilt];
-        setQueue(nextQueue);
-        const idx = currentId ? nextQueue.findIndex((t) => t.id === currentId) : -1;
-        setIndex(idx >= 0 ? idx : playedPrefix.length);
-      } else if (currentSmart) {
-        // Rebuild only what's ahead of the currently heard Smart pick. What was
-        // already played stays pinned; every upcoming Smart slot is replaced.
-        const preservedPrefix = rawCur > 0 ? live.slice(0, rawCur) : [];
-        const sourceForTail = orderedRemaining;
-        const rebuiltTail = sourceForTail.length > 0
-          ? buildSmartQueue(sourceForTail, sourceForTail[0], batch, currentSmart)
-          : []; // no playlist left: don't invent smart-smart adjacency
-        const nextQueue = [...preservedPrefix, currentSmart, ...rebuiltTail];
-        setQueue(nextQueue);
-        const idx = nextQueue.findIndex((t) => t.id === currentSmart.id);
-        setIndex(idx >= 0 ? idx : preservedPrefix.length);
+        if (currentPlaylist) {
+          // Rebuild the currently playing + remaining source in-place; preserve
+          // anything already heard before current. Current audio itself is untouched.
+          const rebuilt = buildSmartQueue(orderedSource, currentPlaylist, batch, playedPrefix[playedPrefix.length - 1] ?? null);
+          const nextQueue = [...playedPrefix, ...rebuilt];
+          setQueue(nextQueue);
+          const idx = currentId ? nextQueue.findIndex((t) => t.id === currentId) : -1;
+          setIndex(idx >= 0 ? idx : playedPrefix.length);
+        } else if (currentSmart) {
+          // Rebuild only what's ahead of the currently heard Smart pick. What was
+          // already played stays pinned; every upcoming Smart slot is replaced.
+          const preservedPrefix = rawCur > 0 ? live.slice(0, rawCur) : [];
+          const sourceForTail = orderedRemaining;
+          const rebuiltTail = sourceForTail.length > 0
+            ? buildSmartQueue(sourceForTail, sourceForTail[0], batch, currentSmart)
+            : []; // no playlist left: don't invent smart-smart adjacency
+          const nextQueue = [...preservedPrefix, currentSmart, ...rebuiltTail];
+          setQueue(nextQueue);
+          const idx = nextQueue.findIndex((t) => t.id === currentSmart.id);
+          setIndex(idx >= 0 ? idx : preservedPrefix.length);
+        } else {
+          applySmartQueue(batch);
+        }
       } else {
-        applySmartQueue(batch);
+        // Drift case: user clicked a different track mid-fetch.
+        // Re-anchor: pin everything up to and including the live track,
+        // rebuild the tail from the remaining source.
+        const liveIdx = liveQueue.findIndex((t) => t.id === liveId);
+        const head = liveIdx >= 0 ? liveQueue.slice(0, liveIdx + 1) : liveQueue;
+        const tailSource = orderedSource.filter((t) => !head.some((h) => h.id === t.id));
+        
+        // Count playlistSinceLastSmart by scanning head backwards
+        let playlistSinceLastSmart = 0;
+        for (let i = head.length - 1; i >= 0; i--) {
+          if (head[i].isSmartShuffle) break;
+          playlistSinceLastSmart++;
+        }
+        
+        const batch = recs.slice(0, Math.max(1, Math.ceil(tailSource.length / 3)));
+        const tail = scheduleSmartTail(tailSource, batch, playlistSinceLastSmart, head[head.length - 1] ?? null);
+        setQueue([...head, ...tail]);
+        setIndex(liveIdx >= 0 ? liveIdx : head.length - 1);
       }
     })();
   }, [applySmartQueue, setIndex, setQueue]);
