@@ -111,7 +111,7 @@ export function AddToPlaylist({ track }: { track: Track }) {
         onMouseDown={stop}
         onClick={(e) => { e.stopPropagation(); e.preventDefault(); setOpen((v) => { const next = !v; if (next) requestAnimationFrame(place); return next; }); }}
         onKeyDown={(e) => e.stopPropagation()}
-        className="flex h-7 w-7 items-center justify-center rounded-full border border-white/10 bg-white/[0.06] text-white/70 opacity-90 transition-opacity hover:bg-white/[0.12] hover:text-white"
+        className="flex h-7 w-7 items-center justify-center rounded-full border border-white/10 bg-white/[0.06] text-white/70 opacity-90 shadow-[inset_0_1px_0_rgba(255,255,255,0.10)] transition-opacity hover:bg-white/[0.12] hover:text-white"
       >
         {added ? <Check className="h-3.5 w-3.5 text-[#ff8fa6]" /> : <Plus className="h-3.5 w-3.5" />}
       </motion.button>

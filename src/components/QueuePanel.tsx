@@ -71,7 +71,7 @@ function SmartAddButton({ track }: { track: Track }) {
       disabled={busy || added}
       onMouseDown={(event) => event.stopPropagation()}
       onClick={(event) => void onClick(event)}
-      className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.06] text-white/70 transition hover:bg-white/[0.12] hover:text-white disabled:cursor-default disabled:opacity-90"
+      className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.06] text-white/70 shadow-[inset_0_1px_0_rgba(255,255,255,0.10)] transition hover:bg-white/[0.12] hover:text-white disabled:cursor-default disabled:opacity-90"
     >
       <span aria-hidden="true" className="text-[13px] leading-none">{added ? "✓" : "+"}</span>
     </button>
@@ -182,26 +182,29 @@ export function QueuePanel() {
           transition: "transform 220ms cubic-bezier(0.22, 1, 0.36, 1), visibility 220ms",
           willChange: "transform",
           contain: "layout paint style",
-          // Opaque glass: background cards must never bleed through the panel.
+          // Liquid Glass: translucent tinted base + light gradient sheen so the
+          // AmbientBackground glows through while text stays readable.
           background:
-            "linear-gradient(180deg, rgba(20, 20, 25, 0.985) 0%, rgba(13, 13, 17, 0.99) 100%)",
-          backdropFilter: "blur(34px) saturate(125%)",
-          WebkitBackdropFilter: "blur(34px) saturate(125%)",
-          boxShadow: "inset 0 1px 0 0 rgba(255,255,255,0.10), -18px 0 48px rgba(0,0,0,0.55)",
+            "linear-gradient(180deg, rgba(255,255,255,0.10) 0%, rgba(255,255,255,0.035) 16%, rgba(255,255,255,0) 42%), linear-gradient(180deg, rgba(30,30,38,0.60) 0%, rgba(17,17,23,0.68) 100%)",
+          backdropFilter: "blur(32px) saturate(170%)",
+          WebkitBackdropFilter: "blur(32px) saturate(170%)",
+          border: "1px solid rgba(255,255,255,0.14)",
+          boxShadow:
+            "inset 0 1px 0 0 rgba(255,255,255,0.22), inset 1px 0 0 0 rgba(255,255,255,0.07), 0 24px 64px rgba(0,0,0,0.50), -18px 0 48px rgba(0,0,0,0.35)",
         }}
       >
-        <div className="flex items-center justify-between gap-2 border-b border-white/[0.06] px-4 py-3.5">
+        <div className="flex items-center justify-between gap-2 border-b border-white/[0.08] bg-gradient-to-b from-white/[0.045] to-transparent px-4 py-3.5">
           <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
             <ListMusic className="h-4 w-4 shrink-0 text-white/45" />
             <span className="shrink-0 text-[13px] font-semibold text-white/85">Очередь</span>
-            <span className="shrink-0 rounded-full bg-white/[0.06] px-1.5 py-[1px] text-[10.5px] font-semibold tabular-nums text-white/45">
+            <span className="shrink-0 rounded-full border border-white/10 bg-white/[0.06] px-1.5 py-[1px] text-[10.5px] font-semibold tabular-nums text-white/50 shadow-[inset_0_1px_0_rgba(255,255,255,0.10)]">
               {queue.length}
             </span>
             {modeBadge && (
               <span
                 title={modeBadge.label}
                 className={clsx(
-                  "flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-2 py-0.5 text-[10px] font-semibold leading-none",
+                  "flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-2 py-0.5 text-[10px] font-semibold leading-none shadow-[inset_0_1px_0_rgba(255,255,255,0.10)]",
                   modeBadge.smart
                     ? "border-[#ff8fa6]/[0.35] bg-[#ff8fa6]/[0.12] text-[#ffb3c6]"
                     : "border-white/10 bg-white/[0.05] text-white/60",
@@ -216,7 +219,7 @@ export function QueuePanel() {
             type="button"
             aria-label="Закрыть очередь"
             onClick={() => player.setQueueOpen(false)}
-            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-white/45 transition-transform hover:scale-110 hover:bg-white/10 active:scale-90"
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.06] text-white/50 shadow-[inset_0_1px_0_rgba(255,255,255,0.10)] transition-colors hover:bg-white/[0.12] hover:text-white active:scale-90"
           >
             <X className="h-3.5 w-3.5" />
           </button>
@@ -230,7 +233,7 @@ export function QueuePanel() {
                 <button type="button" onClick={() => player.clearUpNext()} className="text-[10px] text-white/40 hover:text-white/80">Очистить</button>
               </div>
               {upNextQueue.map((t, i) => (
-                <div key={`upnext-${t.id}-${i}`} className="flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 hover:bg-white/[0.05]">
+                <div key={`upnext-${t.id}-${i}`} className="flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 transition-colors hover:bg-white/[0.06]">
                   <span className="min-w-0 truncate text-[12px] text-white/80">{t.title} · <QueueArtists track={t} withMeta={i < 5} /></span>
                   <button type="button" aria-label="Удалить" onClick={() => player.removeUpNext(i)} className="text-white/40 hover:text-white/80">✕</button>
                 </div>
@@ -243,7 +246,7 @@ export function QueuePanel() {
           </div>
           {queue.length === 0 && (
             <div className="px-4 py-10 text-center">
-              <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-white/[0.04] text-white/30">
+              <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl border border-white/10 bg-white/[0.05] text-white/35 shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]">
                 <Play className="h-5 w-5" />
               </div>
               <div className="mt-3 text-[13px] font-medium text-white/60">Очередь пуста</div>
@@ -268,7 +271,9 @@ export function QueuePanel() {
                 onClick={() => player.jumpTo(index)}
                 className={clsx(
                   "group relative flex w-full cursor-pointer items-center gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors duration-150",
-                  active ? "bg-white/[0.075]" : "bg-transparent hover:bg-white/[0.045]",
+                  active
+                    ? "bg-white/[0.075] shadow-[inset_0_1px_0_rgba(255,255,255,0.12),inset_0_0_0_1px_rgba(255,255,255,0.08)]"
+                    : "bg-transparent hover:bg-white/[0.045]",
                   isSmart &&
                     "bg-[#ff8fa6]/[0.055] before:absolute before:bottom-1.5 before:left-0 before:top-1.5 before:w-[2px] before:rounded-full before:bg-[#ff8fa6]/60",
                   isSmart && !active && "hover:bg-[#ff8fa6]/[0.085]",
@@ -312,7 +317,7 @@ export function QueuePanel() {
                     <QueueArtists track={item} withMeta={withMeta} />
                   </div>
                   {isSmart && (
-                    <span className="mt-1 inline-flex items-center gap-1 rounded-full border border-[#ff8fa6]/25 bg-[#ff8fa6]/10 px-1.5 py-[1px] text-[9px] font-semibold leading-tight text-[#ffb3c6]">
+                    <span className="mt-1 inline-flex items-center gap-1 rounded-full border border-[#ff8fa6]/25 bg-[#ff8fa6]/10 px-1.5 py-[1px] text-[9px] font-semibold leading-tight text-[#ffb3c6] shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]">
                       <span aria-hidden="true">✦</span>
                       Рекомендация
                     </span>
@@ -330,7 +335,7 @@ export function QueuePanel() {
             <button
               type="button"
               onClick={() => setExtraUpcoming((count) => count + UPCOMING_VISIBLE)}
-              className="mt-1 w-full rounded-xl border border-white/[0.07] bg-white/[0.03] px-3 py-2 text-[11.5px] font-medium text-white/60 transition-colors hover:bg-white/[0.07] hover:text-white/85"
+              className="mt-1 w-full rounded-xl border border-white/10 bg-white/[0.05] px-3 py-2 text-[11.5px] font-medium text-white/60 shadow-[inset_0_1px_0_rgba(255,255,255,0.08)] transition-colors hover:bg-white/[0.09] hover:text-white/85"
             >
               Показать ещё {Math.min(UPCOMING_VISIBLE, queue.length - end)}
             </button>
@@ -338,7 +343,11 @@ export function QueuePanel() {
         </div>
 
         {queue.length > 0 && (
-          <div className="border-t border-white/[0.06] px-5 py-3 text-[10.5px] text-white/30">
+          <div className="relative px-5 py-3 text-[10.5px] text-white/30">
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-x-4 top-0 h-px bg-gradient-to-r from-transparent via-white/[0.10] to-transparent"
+            />
             {player.repeat === "one"
               ? "Повтор текущего трека"
               : smart
