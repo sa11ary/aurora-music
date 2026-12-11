@@ -228,6 +228,37 @@ html.app-hidden *::after {
   animation-play-state: paused !important;
 }
 
+/* Idle mode: window hidden/unfocused for ~5 min — drop every backdrop blur and
+   hide the animated ambient blobs so the GPU does almost nothing while audio
+   keeps playing. Class is removed instantly on focus/restore. */
+html.app-idle *,
+html.app-idle *::before,
+html.app-idle *::after {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+html.app-idle .glass {
+  background: linear-gradient(155deg, rgba(24, 24, 29, 0.96) 0%, rgba(20, 20, 25, 0.96) 100%);
+}
+
+html.app-idle .glass-soft {
+  background: linear-gradient(160deg, rgba(22, 22, 27, 0.94), rgba(18, 18, 23, 0.94));
+}
+
+html.app-idle .liquid-glass {
+  background: rgba(20, 20, 24, 0.96);
+}
+
+html.app-idle .liquid-glass-soft {
+  background: rgba(22, 22, 27, 0.92);
+}
+
+/* Hide the animated ambient blobs entirely (no paint, no blur compositing). */
+html.app-idle .ambient-blob {
+  display: none !important;
+}
+
 /* Apple Liquid Glass: dense translucent panels + crisp glass edges + inner highlight.
    Applied to panels/modals/controls only — NEVER per-row inside VirtualizedTracks. */
 .liquid-glass {

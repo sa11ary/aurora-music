@@ -46,7 +46,7 @@ export function AmbientBackground({ palette }: { palette: RGB[] | undefined | nu
           opacity: [0.5, 0.72, 0.48, 0.5],
         }}
         transition={{ duration: 26, repeat: hidden ? 0 : Infinity, ease: "easeInOut" }}
-        className="absolute -left-40 top-[-18%] h-[640px] w-[640px] rounded-full blur-[72px]"
+        className="ambient-blob absolute -left-40 top-[-18%] h-[640px] w-[640px] rounded-full blur-[72px]"
         style={{ backgroundColor: rgba(primary, 0.28) }}
       />
       <motion.div
@@ -56,7 +56,7 @@ export function AmbientBackground({ palette }: { palette: RGB[] | undefined | nu
           opacity: [0.42, 0.6, 0.4, 0.42],
         }}
         transition={{ duration: 31, repeat: hidden ? 0 : Infinity, ease: "easeInOut" }}
-        className="absolute -right-48 top-[4%] h-[680px] w-[680px] rounded-full blur-[80px]"
+        className="ambient-blob absolute -right-48 top-[4%] h-[680px] w-[680px] rounded-full blur-[80px]"
         style={{ backgroundColor: rgba(secondary, 0.22) }}
       />
       <motion.div
@@ -66,7 +66,7 @@ export function AmbientBackground({ palette }: { palette: RGB[] | undefined | nu
           opacity: [0.3, 0.46, 0.3, 0.3],
         }}
         transition={{ duration: 24, repeat: hidden ? 0 : Infinity, ease: "easeInOut" }}
-        className="absolute bottom-[-28%] left-[32%] h-[560px] w-[760px] rounded-full blur-[88px]"
+        className="ambient-blob absolute bottom-[-28%] left-[32%] h-[560px] w-[760px] rounded-full blur-[88px]"
         style={{ backgroundColor: rgba(tertiary, 0.2) }}
       />
 
